@@ -1,117 +1,117 @@
-# Chapter 14: Input and Interaction
+# Chương 14: Input và Tương Tác
 
-## Raw Bytes, Meaningful Actions
+## Từ Byte Thô Đến Hành Động Có Nghĩa
 
-When you press Ctrl+X followed by Ctrl+K in Claude Code, the terminal sends two byte sequences separated by perhaps 200 milliseconds. The first is `0x18` (ASCII CAN). The second is `0x0B` (ASCII VT). Neither of these bytes carries any inherent meaning beyond "control character." The input system must recognize that these two bytes, arriving in sequence within a timeout window, constitute the chord `ctrl+x ctrl+k`, which maps to the action `chat:killAgents`, which terminates all running sub-agents.
+Khi bạn nhấn Ctrl+X rồi Ctrl+K trong Claude Code, terminal gửi hai chuỗi byte cách nhau khoảng 200 mili giây. Chuỗi đầu tiên là `0x18` (ASCII CAN). Chuỗi thứ hai là `0x0B` (ASCII VT). Không byte nào mang nghĩa gì ngoài "ký tự điều khiển." Hệ thống input phải nhận ra rằng hai byte này, đến liên tiếp trong một khoảng thời gian chờ, tạo thành tổ hợp phím (chord) `ctrl+x ctrl+k`, ánh xạ đến hành động `chat:killAgents`, tức là kết thúc toàn bộ sub-agent đang chạy.
 
-Between the raw bytes and the killed agents, six systems activate: a tokenizer splits escape sequences, a parser classifies them across five terminal protocols, a keybinding resolver matches the sequence against context-specific bindings, a chord state machine manages the multi-key sequence, a handler executes the action, and React batches the resulting state updates into a single render.
+Giữa các byte thô và các agent bị kết thúc, sáu hệ thống được kích hoạt: một bộ tokenizer chia tách các escape sequence, một bộ parser phân loại chúng theo năm giao thức terminal, một bộ giải quyết keybinding (keybinding resolver) khớp chuỗi với các binding theo ngữ cảnh, một máy trạng thái chord (chord state machine) quản lý chuỗi nhiều phím, một handler thực thi hành động, và React gom tất cả cập nhật trạng thái từ một lần render.
 
-The difficulty is not in any one of these systems. It is in the combinatorial explosion of terminal diversity. iTerm2 sends Kitty keyboard protocol sequences. macOS Terminal sends legacy VT220 sequences. Ghostty over SSH sends xterm modifyOtherKeys. tmux may eat, transform, or passthrough any of these depending on its configuration. Windows Terminal has its own quirks with VT mode. The input system must produce correct `ParsedKey` objects from all of them, because a user should not have to know which keyboard protocol their terminal uses.
+Khó khăn không nằm ở bất kỳ hệ thống nào trong số này. Mà nằm ở sự bùng nổ tổ hợp của sự đa dạng terminal. iTerm2 gửi các chuỗi theo giao thức Kitty keyboard. macOS Terminal gửi các chuỗi VT220 cũ. Ghostty qua SSH gửi xterm modifyOtherKeys. tmux có thể nuốt, biến đổi, hoặc truyền thẳng bất kỳ chuỗi nào trong số này tùy theo cấu hình. Windows Terminal có những đặc điểm riêng với chế độ VT. Hệ thống input phải tạo ra các đối tượng `ParsedKey` chính xác từ tất cả chúng, vì người dùng không nên cần biết terminal của họ sử dụng giao thức keyboard nào.
 
-This chapter traces the path from raw bytes to meaningful actions across that landscape.
+Chương này theo dõi con đường từ byte thô đến hành động có nghĩa qua bức tranh đó.
 
-The design philosophy is progressive enhancement with graceful degradation. On a modern terminal with Kitty keyboard protocol support, Claude Code gets full modifier detection (Ctrl+Shift+A is distinct from Ctrl+A), super key reporting (Cmd shortcuts), and unambiguous key identification. On a legacy terminal over SSH, it falls back to the best available protocol, losing some modifier distinctions but keeping core functionality intact. The user never sees an error message about their terminal being unsupported. They might not be able to use `ctrl+shift+f` for global search, but `ctrl+r` for history search works everywhere.
+Triết lý thiết kế là cải tiến dần dần với suy giảm duyên dáng (progressive enhancement with graceful degradation). Trên terminal hiện đại hỗ trợ giao thức Kitty keyboard, Claude Code nhận được phát hiện modifier đầy đủ (Ctrl+Shift+A khác với Ctrl+A), báo cáo phím super (phím tắt Cmd), và nhận dạng phím không mơ hồ. Trên terminal cũ qua SSH, nó rơi về giao thức tốt nhất có thể, mất một số phân biệt modifier nhưng giữ chức năng cốt lõi. Người dùng không bao giờ thấy thông báo lỗi về việc terminal không được hỗ trợ. Họ có thể không dùng được `ctrl+shift+f` để tìm kiếm toàn cục, nhưng `ctrl+r` để tìm kiếm lịch sử hoạt động ở mọi nơi.
 
 ---
 
-## The Key Parsing Pipeline
+## Pipeline Phân Tích Phím
 
-Input arrives as chunks of bytes on stdin. The pipeline processes them in stages:
+Input đến dưới dạng các khối byte trên stdin. Pipeline xử lý chúng theo từng giai đoạn:
 
 ```mermaid
 flowchart TD
     STDIN["stdin (raw bytes)"] --> READ["App.handleReadable()"]
     READ --> PROC["processInput(chunk)"]
     PROC --> PARSE["parseMultipleKeypresses(state, input)"]
-    PARSE --> TOK["termio tokenizer<br/>splits escape sequences, 50ms timeout"]
+    PARSE --> TOK["termio tokenizer<br/>chia escape sequences, timeout 50ms"]
 
-    TOK --> CLS{Classify token}
-    CLS -->|Terminal response| TQ[TerminalQuerier<br/>DA1, XTVERSION, cursor pos]
-    CLS -->|Mouse event| SEL[Selection/click handlers]
-    CLS -->|Keypress| KBD[handleInput + DOM dispatch]
+    TOK --> CLS{Phân loại token}
+    CLS -->|Phản hồi terminal| TQ[TerminalQuerier<br/>DA1, XTVERSION, cursor pos]
+    CLS -->|Sự kiện chuột| SEL[Selection/click handlers]
+    CLS -->|Nhấn phím| KBD[handleInput + DOM dispatch]
 
-    KBD --> BATCH["reconciler.discreteUpdates()<br/>batch all keys from single read()"]
+    KBD --> BATCH["reconciler.discreteUpdates()<br/>gom tất cả phím từ một lần read()"]
     SEL --> BATCH
 
     style STDIN fill:#fff3e0
     style BATCH fill:#e8f5e9
 ```
 
-The tokenizer is the foundation. Terminal input is a stream of bytes that mixes printable characters, control codes, and multi-byte escape sequences with no explicit framing. A single `read()` from stdin might return `\x1b[1;5A` (Ctrl+Up arrow), or it might return `\x1b` in one read and `[1;5A` in the next, depending on how fast bytes arrive from the PTY. The tokenizer maintains a state machine that buffers partial escape sequences and emits complete tokens.
+Tokenizer là nền tảng. Input terminal là một luồng byte trộn lẫn ký tự in được, mã điều khiển, và escape sequence nhiều byte mà không có khung rõ ràng. Một lần `read()` từ stdin có thể trả về `\x1b[1;5A` (Ctrl+mũi tên lên), hoặc có thể trả về `\x1b` ở một lần đọc và `[1;5A` ở lần tiếp theo, tùy thuộc vào tốc độ byte đến từ PTY. Tokenizer duy trì một máy trạng thái đệm các escape sequence chưa hoàn chỉnh và phát ra các token hoàn chỉnh.
 
-The incomplete-sequence problem is fundamental. When the tokenizer sees a lone `\x1b`, it cannot know whether this is the Escape key or the start of a CSI sequence. It buffers the byte and starts a 50ms timer. If no continuation arrives, the buffer is flushed and the `\x1b` becomes an Escape keypress. But before flushing, the tokenizer checks `stdin.readableLength` -- if bytes are waiting in the kernel buffer, the timer re-arms rather than flushing. This handles the case where the event loop was blocked past 50ms and the continuation bytes are already buffered but not yet read.
+Vấn đề chuỗi chưa hoàn chỉnh là căn bản. Khi tokenizer thấy một `\x1b` đơn lẻ, nó không thể biết đây là phím Escape hay phần đầu của một chuỗi CSI. Nó đệm byte và bắt đầu đếm ngược 50ms. Nếu không có dữ liệu tiếp theo đến, bộ đệm được xả và `\x1b` trở thành thao tác nhấn phím Escape. Nhưng trước khi xả, tokenizer kiểm tra `stdin.readableLength` -- nếu có byte đang chờ trong bộ đệm kernel, bộ đếm thời gian được khởi động lại thay vì xả. Điều này xử lý trường hợp event loop bị chặn quá 50ms và các byte tiếp theo đã được đệm nhưng chưa được đọc.
 
-For paste operations, the timeout extends to 500ms. Pasted text can be large and arrive in multiple chunks.
+Với các thao tác dán, thời gian chờ kéo dài đến 500ms. Văn bản dán có thể lớn và đến trong nhiều khối.
 
-All parsed keys from a single `read()` are processed in one `reconciler.discreteUpdates()` call. This batches React state updates so that pasting 100 characters produces one re-render, not 100. The batching is essential: without it, each character in a paste would trigger a full reconciliation cycle -- state update, reconciliation, commit, Yoga layout, render, diff, write. At 5ms per cycle, a 100-character paste would take 500ms to process. With batching, the same paste takes one 5ms cycle.
+Tất cả các phím đã phân tích từ một lần `read()` được xử lý trong một lần gọi `reconciler.discreteUpdates()`. Điều này gom các cập nhật trạng thái React lại để dán 100 ký tự tạo ra một lần re-render, không phải 100. Việc gom là thiết yếu: nếu không có nó, mỗi ký tự trong một thao tác dán sẽ kích hoạt một chu kỳ reconciliation đầy đủ -- cập nhật trạng thái, reconciliation, commit, Yoga layout, render, diff, write. Với 5ms mỗi chu kỳ, thao tác dán 100 ký tự sẽ mất 500ms để xử lý. Với việc gom, cùng thao tác dán đó mất một chu kỳ 5ms.
 
-### stdin Management
+### Quản Lý stdin
 
-The `App` component manages raw mode via reference counting. When any component needs raw input (the prompt, a dialog, vim mode), it calls `setRawMode(true)`, incrementing a counter. When it no longer needs raw input, it calls `setRawMode(false)`, decrementing. Raw mode is only disabled when the counter reaches zero. This prevents a common bug in terminal applications: component A enables raw mode, component B enables raw mode, component A disables raw mode, and suddenly component B's input breaks because raw mode was globally disabled.
+Component `App` quản lý raw mode qua bộ đếm tham chiếu (reference counting). Khi bất kỳ component nào cần raw input (prompt, dialog, vim mode), nó gọi `setRawMode(true)`, tăng bộ đếm. Khi không còn cần raw input, nó gọi `setRawMode(false)`, giảm bộ đếm. Raw mode chỉ bị tắt khi bộ đếm về không. Điều này ngăn một lỗi phổ biến trong các ứng dụng terminal: component A bật raw mode, component B bật raw mode, component A tắt raw mode, và đột nhiên input của component B bị hỏng vì raw mode bị tắt toàn cục.
 
-When raw mode is first enabled, the App:
+Khi raw mode được bật lần đầu, App:
 
-1. Stops early input capture (the bootstrap-phase mechanism that collects keystrokes before React mounts)
-2. Puts stdin into raw mode (no line buffering, no echo, no signal processing)
-3. Attaches a `readable` listener for async input processing
-4. Enables bracketed paste (so pasted text is identifiable)
-5. Enables focus reporting (so the app knows when the terminal window gains/loses focus)
-6. Enables extended key reporting (Kitty keyboard protocol + xterm modifyOtherKeys)
+1. Dừng capture input sớm (cơ chế giai đoạn bootstrap thu thập phím trước khi React mount)
+2. Đặt stdin vào raw mode (không đệm dòng, không echo, không xử lý tín hiệu)
+3. Gắn listener `readable` để xử lý input bất đồng bộ
+4. Bật bracketed paste (để văn bản dán có thể nhận dạng được)
+5. Bật báo cáo focus (để ứng dụng biết khi cửa sổ terminal được/mất focus)
+6. Bật báo cáo phím mở rộng (giao thức Kitty keyboard + xterm modifyOtherKeys)
 
-On disable, all of these are reversed in the opposite order. The careful sequencing prevents escape sequence leaks -- disabling extended key reporting before disabling raw mode ensures that the terminal does not continue sending Kitty-encoded sequences after the app has stopped parsing them.
+Khi tắt, tất cả những điều này được đảo ngược theo thứ tự ngược lại. Trình tự cẩn thận ngăn rò rỉ escape sequence -- tắt báo cáo phím mở rộng trước khi tắt raw mode đảm bảo terminal không tiếp tục gửi các chuỗi mã hóa Kitty sau khi ứng dụng đã dừng phân tích chúng.
 
-The `onExit` signal handler (via the `signal-exit` package) ensures cleanup happens even on unexpected termination. If the process receives SIGTERM or SIGINT, the handler disables raw mode, restores the terminal state, exits alternate screen if active, and re-shows the cursor before the process exits. Without this cleanup, a crashed Claude Code session would leave the terminal in raw mode with no cursor and no echo -- the user would need to blindly type `reset` to recover their terminal.
+Handler tín hiệu `onExit` (qua package `signal-exit`) đảm bảo dọn dẹp xảy ra ngay cả khi kết thúc bất ngờ. Nếu process nhận SIGTERM hoặc SIGINT, handler tắt raw mode, khôi phục trạng thái terminal, thoát alternate screen nếu đang hoạt động, và hiển thị lại cursor trước khi process thoát. Không có sự dọn dẹp này, một phiên Claude Code bị crash sẽ để terminal trong raw mode không có cursor và không có echo -- người dùng phải gõ mù `reset` để khôi phục terminal của họ.
 
 ---
 
-## Multi-Protocol Support
+## Hỗ Trợ Đa Giao Thức
 
-Terminals do not agree on how to encode keyboard input. A modern terminal emulator like Kitty sends structured sequences with full modifier information. A legacy terminal over SSH sends ambiguous byte sequences that require context to interpret. Claude Code's parser handles five distinct protocols simultaneously, because the user's terminal might be any of them.
+Các terminal không đồng ý về cách mã hóa keyboard input. Một terminal emulator hiện đại như Kitty gửi các chuỗi có cấu trúc với thông tin modifier đầy đủ. Một terminal cũ qua SSH gửi các chuỗi byte mơ hồ đòi hỏi ngữ cảnh để giải thích. Parser của Claude Code xử lý năm giao thức riêng biệt đồng thời, vì terminal của người dùng có thể là bất kỳ giao thức nào trong số đó.
 
-**CSI u (Kitty keyboard protocol)** is the modern standard. Format: `ESC [ codepoint [; modifier] u`. Example: `ESC[13;2u` is Shift+Enter, `ESC[27u` is Escape with no modifiers. The codepoint identifies the key unambiguously -- there is no ambiguity between Escape-the-key and Escape-as-sequence-prefix. The modifier word encodes shift, alt, ctrl, and super (Cmd) as individual bits. Claude Code enables this protocol on terminals that support it via the `ENABLE_KITTY_KEYBOARD` escape sequence at startup, and disables it on exit via `DISABLE_KITTY_KEYBOARD`. The protocol is detected through a query/response handshake: the application sends `CSI ? u` and the terminal responds with `CSI ? flags u`, where `flags` indicates the supported protocol level.
+**CSI u (giao thức Kitty keyboard)** là tiêu chuẩn hiện đại. Định dạng: `ESC [ codepoint [; modifier] u`. Ví dụ: `ESC[13;2u` là Shift+Enter, `ESC[27u` là Escape không có modifier. Codepoint xác định phím một cách không mơ hồ -- không có sự mơ hồ giữa Escape-là-phím và Escape-là-tiền-tố-chuỗi. Từ modifier mã hóa shift, alt, ctrl, và super (Cmd) như các bit riêng lẻ. Claude Code bật giao thức này trên các terminal hỗ trợ nó qua escape sequence `ENABLE_KITTY_KEYBOARD` khi khởi động, và tắt nó khi thoát qua `DISABLE_KITTY_KEYBOARD`. Giao thức được phát hiện qua một cơ chế bắt tay query/response: ứng dụng gửi `CSI ? u` và terminal phản hồi bằng `CSI ? flags u`, trong đó `flags` chỉ ra cấp độ giao thức được hỗ trợ.
 
-**xterm modifyOtherKeys** is the fallback for terminals like Ghostty over SSH, where the Kitty protocol is not negotiated. Format: `ESC [ 27 ; modifier ; keycode ~`. Note that the parameter order is reversed from CSI u -- modifier comes before keycode, then keycode. This is a common source of parser bugs. The protocol is enabled via `CSI > 4 ; 2 m` and emitted by Ghostty, tmux, and xterm when the terminal's TERM identification is not detected (common over SSH where `TERM_PROGRAM` is not forwarded).
+**xterm modifyOtherKeys** là phương án dự phòng cho các terminal như Ghostty qua SSH, nơi giao thức Kitty không được thương lượng. Định dạng: `ESC [ 27 ; modifier ; keycode ~`. Lưu ý rằng thứ tự tham số bị đảo ngược so với CSI u -- modifier đến trước keycode, rồi keycode. Đây là nguồn lỗi parser phổ biến. Giao thức được bật qua `CSI > 4 ; 2 m` và được phát ra bởi Ghostty, tmux, và xterm khi nhận dạng TERM của terminal không được phát hiện (phổ biến qua SSH nơi `TERM_PROGRAM` không được chuyển tiếp).
 
-**Legacy terminal sequences** cover everything else: function keys via `ESC O` and `ESC [` sequences, arrow keys, numpad, Home/End/Insert/Delete, and the full zoo of VT100/VT220/xterm variations accumulated over 40 years of terminal evolution. The parser uses two regular expressions to match these: `FN_KEY_RE` for the `ESC O/N/[/[[` prefix pattern (matching function keys, arrow keys, and their modified variants), and `META_KEY_CODE_RE` for meta-key codes (`ESC` followed by a single alphanumeric, the traditional Alt+key encoding).
+**Chuỗi terminal cũ** bao gồm tất cả còn lại: function key qua chuỗi `ESC O` và `ESC [`, phím mũi tên, numpad, Home/End/Insert/Delete, và toàn bộ zoo các biến thể VT100/VT220/xterm tích lũy qua 40 năm phát triển terminal. Parser sử dụng hai regular expression để khớp những điều này: `FN_KEY_RE` cho mẫu tiền tố `ESC O/N/[/[[` (khớp function key, phím mũi tên, và các biến thể modifier của chúng), và `META_KEY_CODE_RE` cho mã meta-key (`ESC` theo sau một ký tự chữ số, mã hóa truyền thống Alt+phím).
 
-The challenge with legacy sequences is ambiguity. `ESC [ 1 ; 2 R` could be Shift+F3 or a cursor position report, depending on context. The parser resolves this with a private-marker check: cursor position reports use `CSI ? row ; col R` (with the `?` private marker), while modified function keys use `CSI params R` (without it). This disambiguation is why Claude Code requests DECXCPR (extended cursor position reports) rather than standard CPR -- the extended form is unambiguous.
+Thách thức với các chuỗi cũ là sự mơ hồ. `ESC [ 1 ; 2 R` có thể là Shift+F3 hoặc báo cáo vị trí cursor, tùy theo ngữ cảnh. Parser giải quyết điều này với kiểm tra private-marker: báo cáo vị trí cursor sử dụng `CSI ? row ; col R` (với private marker `?`), trong khi function key với modifier sử dụng `CSI params R` (không có). Sự phân biệt này là lý do tại sao Claude Code yêu cầu DECXCPR (báo cáo vị trí cursor mở rộng) thay vì CPR tiêu chuẩn -- hình thức mở rộng không mơ hồ.
 
-Terminal identification adds another layer of complexity. On startup, Claude Code sends an `XTVERSION` query (`CSI > 0 q`) to discover the terminal's name and version. The response (`DCS > | name ST`) survives SSH connections -- unlike `TERM_PROGRAM`, which is an environment variable that does not propagate through SSH. Knowing the terminal identity allows the parser to handle terminal-specific quirks. For example, xterm.js (used by VS Code's integrated terminal) has different escape sequence behavior from native xterm, and the identification string (`xterm.js(X.Y.Z)`) allows the parser to account for these differences.
+Nhận dạng terminal thêm một lớp phức tạp khác. Khi khởi động, Claude Code gửi một query `XTVERSION` (`CSI > 0 q`) để khám phá tên và phiên bản terminal. Phản hồi (`DCS > | name ST`) tồn tại qua các kết nối SSH -- không giống `TERM_PROGRAM`, là biến môi trường không lan truyền qua SSH. Biết danh tính terminal cho phép parser xử lý các quirk đặc thù của terminal. Ví dụ, xterm.js (được sử dụng bởi terminal tích hợp của VS Code) có hành vi escape sequence khác với xterm gốc, và chuỗi nhận dạng (`xterm.js(X.Y.Z)`) cho phép parser giải quyết những khác biệt này.
 
-**SGR mouse events** use the format `ESC [ < button ; col ; row M/m`, where `M` is press and `m` is release. Button codes encode the action: 0/1/2 for left/middle/right click, 64/65 for wheel up/down (0x40 OR'd with a wheel bit), 32+ for drag (0x20 OR'd with a motion bit). Wheel events are converted to `ParsedKey` objects so they flow through the keybinding system; click and drag events become `ParsedMouse` objects routed to the selection handler.
+**Sự kiện chuột SGR** sử dụng định dạng `ESC [ < button ; col ; row M/m`, trong đó `M` là nhấn và `m` là thả. Mã button mã hóa hành động: 0/1/2 cho nhấp trái/giữa/phải, 64/65 cho cuộn lên/xuống (0x40 OR'd với một bit cuộn), 32+ cho kéo (0x20 OR'd với một bit chuyển động). Sự kiện cuộn được chuyển đổi thành đối tượng `ParsedKey` để chúng chạy qua hệ thống keybinding; sự kiện nhấp và kéo trở thành đối tượng `ParsedMouse` được định tuyến đến selection handler.
 
-**Bracketed paste** wraps pasted content between `ESC [200~` and `ESC [201~` markers. Everything between the markers becomes a single `ParsedKey` with `isPasted: true`, regardless of what escape sequences the pasted text might contain. This prevents pasted code from being interpreted as commands -- a critical safety feature when a user pastes a code snippet containing `\x03` (which is Ctrl+C as a raw byte).
+**Bracketed paste** bao bọc nội dung dán giữa các marker `ESC [200~` và `ESC [201~`. Mọi thứ giữa các marker trở thành một `ParsedKey` duy nhất với `isPasted: true`, bất kể nội dung dán có thể chứa escape sequence nào. Điều này ngăn mã dán được hiểu là lệnh -- một tính năng an toàn quan trọng khi người dùng dán một đoạn code chứa `\x03` (là Ctrl+C dưới dạng byte thô).
 
-The output types from the parser form a clean discriminated union:
+Các kiểu đầu ra từ parser tạo thành một discriminated union gọn gàng:
 
 ```typescript
 type ParsedKey = {
   kind: 'key';
-  name: string;        // 'return', 'escape', 'a', 'f1', etc.
+  name: string;        // 'return', 'escape', 'a', 'f1', v.v.
   ctrl: boolean; meta: boolean; shift: boolean;
   option: boolean; super: boolean;
-  sequence: string;    // Raw escape sequence for debugging
-  isPasted: boolean;   // Inside bracketed paste
+  sequence: string;    // Escape sequence thô để debug
+  isPasted: boolean;   // Bên trong bracketed paste
 }
 
 type ParsedMouse = {
   kind: 'mouse';
-  button: number;      // SGR button code
+  button: number;      // Mã button SGR
   action: 'press' | 'release';
-  col: number; row: number;  // 1-indexed terminal coordinates
+  col: number; row: number;  // Tọa độ terminal 1-indexed
 }
 
 type ParsedResponse = {
   kind: 'response';
-  response: TerminalResponse;  // Routed to TerminalQuerier
+  response: TerminalResponse;  // Được định tuyến đến TerminalQuerier
 }
 ```
 
-The `kind` discriminant ensures that downstream code handles each input type explicitly. A key cannot be accidentally processed as a mouse event; a terminal response cannot be accidentally interpreted as a keypress. The `ParsedKey` type also carries the raw `sequence` string for debugging -- when a user reports "pressing Ctrl+Shift+A does nothing," the debug log can show exactly what byte sequence the terminal sent, making it possible to diagnose whether the issue is in the terminal's encoding, the parser's recognition, or the keybinding's configuration.
+Discriminant `kind` đảm bảo rằng code downstream xử lý từng loại input một cách rõ ràng. Một phím không thể vô tình được xử lý như sự kiện chuột; phản hồi terminal không thể vô tình được hiểu là nhấn phím. Kiểu `ParsedKey` cũng mang chuỗi `sequence` thô để debug -- khi người dùng báo cáo "nhấn Ctrl+Shift+A không có gì xảy ra," log debug có thể hiển thị chính xác chuỗi byte nào terminal đã gửi, giúp có thể chẩn đoán liệu vấn đề nằm ở mã hóa của terminal, nhận dạng của parser, hay cấu hình của keybinding.
 
-The `isPasted` flag on `ParsedKey` is critical for security. When bracketed paste is enabled, the terminal wraps pasted content in marker sequences. The parser sets `isPasted: true` on the resulting key event, and the keybinding resolver skips keybinding matching for pasted keys. Without this, pasting text containing `\x03` (Ctrl+C as a raw byte) or escape sequences would trigger application commands. With it, pasted content is treated as literal text input regardless of its byte content.
+Flag `isPasted` trên `ParsedKey` rất quan trọng cho bảo mật. Khi bracketed paste được bật, terminal bao bọc nội dung dán trong các chuỗi marker. Parser đặt `isPasted: true` trên key event kết quả, và keybinding resolver bỏ qua khớp keybinding cho các phím được dán. Không có điều này, dán văn bản chứa `\x03` (Ctrl+C dưới dạng byte thô) hoặc escape sequence sẽ kích hoạt lệnh ứng dụng. Với nó, nội dung dán được coi là text input theo nghĩa đen bất kể nội dung byte của nó là gì.
 
-The parser also recognizes terminal responses -- sequences sent by the terminal itself in answer to queries. These include device attributes (DA1, DA2), cursor position reports, Kitty keyboard flag responses, XTVERSION (terminal identification), and DECRPM (mode status). These are routed to a `TerminalQuerier` rather than the input handler:
+Parser cũng nhận ra các phản hồi terminal -- các chuỗi do chính terminal gửi để trả lời các query. Chúng bao gồm device attribute (DA1, DA2), báo cáo vị trí cursor, phản hồi flag Kitty keyboard, XTVERSION (nhận dạng terminal), và DECRPM (trạng thái chế độ). Chúng được định tuyến đến một `TerminalQuerier` thay vì input handler:
 
 ```typescript
 type TerminalResponse =
@@ -124,37 +124,37 @@ type TerminalResponse =
   | { type: 'xtversion'; version: string }
 ```
 
-**Modifier decoding** follows the XTerm convention: the modifier word is `1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0) + (super ? 8 : 0)`. The `meta` field in `ParsedKey` maps to Alt/Option (bit 2). The `super` field is distinct (bit 8, Cmd on macOS). This distinction matters because Cmd shortcuts are reserved by the OS and cannot be captured by terminal applications -- unless the terminal uses the Kitty protocol, which reports super-modified keys that other protocols silently swallow.
+**Giải mã modifier** tuân theo quy ước XTerm: từ modifier là `1 + (shift ? 1 : 0) + (alt ? 2 : 0) + (ctrl ? 4 : 0) + (super ? 8 : 0)`. Trường `meta` trong `ParsedKey` ánh xạ đến Alt/Option (bit 2). Trường `super` là riêng biệt (bit 8, Cmd trên macOS). Sự phân biệt này quan trọng vì các phím tắt Cmd được dành cho OS và không thể bị ứng dụng terminal capture -- trừ khi terminal sử dụng giao thức Kitty, báo cáo các phím super-modified mà các giao thức khác nuốt lặng lẽ.
 
-A stdin-gap detector triggers terminal mode re-assertion when no input arrives for 5 seconds after a gap. This handles tmux reattach and laptop wake scenarios, where the terminal's keyboard mode may have been reset by the multiplexer or the OS. When re-assertion fires, it re-sends `ENABLE_KITTY_KEYBOARD`, `ENABLE_MODIFY_OTHER_KEYS`, bracketed paste, and focus reporting sequences. Without this, detaching from a tmux session and reattaching would silently downgrade the keyboard protocol to legacy mode, breaking modifier detection for the rest of the session.
+Bộ phát hiện stdin-gap kích hoạt việc khẳng định lại chế độ terminal khi không có input nào đến trong 5 giây sau một khoảng trống. Điều này xử lý các kịch bản tái gắn tmux và thức dậy từ ngủ của laptop, nơi chế độ keyboard của terminal có thể đã được đặt lại bởi multiplexer hoặc OS. Khi tái khẳng định kích hoạt, nó gửi lại các chuỗi `ENABLE_KITTY_KEYBOARD`, `ENABLE_MODIFY_OTHER_KEYS`, bracketed paste, và báo cáo focus. Không có điều này, tách khỏi một phiên tmux và gắn lại sẽ lặng lẽ hạ cấp giao thức keyboard về chế độ cũ, phá vỡ phát hiện modifier cho phần còn lại của phiên.
 
-### The Terminal I/O Layer
+### Lớp Terminal I/O
 
-Beneath the parser sits a structured terminal I/O subsystem in `ink/termio/`:
+Bên dưới parser là một hệ thống con terminal I/O có cấu trúc trong `ink/termio/`:
 
-- **csi.ts** -- CSI (Control Sequence Introducer) sequences: cursor movement, erase, scroll regions, bracketed paste enable/disable, focus event enable/disable, Kitty keyboard protocol enable/disable
-- **dec.ts** -- DEC private mode sequences: alternate screen buffer (1049), mouse tracking modes (1000/1002/1003), cursor visibility, bracketed paste (2004), focus events (1004)
-- **osc.ts** -- Operating System Commands: clipboard access (OSC 52), tab status, iTerm2 progress indicators, tmux/screen multiplexer wrapping (DCS passthrough for sequences that need to traverse a multiplexer boundary)
-- **sgr.ts** -- Select Graphic Rendition: the ANSI style code system (colors, bold, italic, underline, inverse)
-- **tokenize.ts** -- The stateful tokenizer for escape sequence boundary detection
+- **csi.ts** -- Chuỗi CSI (Control Sequence Introducer): di chuyển cursor, xóa, vùng cuộn, bật/tắt bracketed paste, bật/tắt focus event, bật/tắt giao thức Kitty keyboard
+- **dec.ts** -- Chuỗi DEC private mode: bộ đệm alternate screen (1049), chế độ theo dõi chuột (1000/1002/1003), hiển thị cursor, bracketed paste (2004), focus event (1004)
+- **osc.ts** -- Operating System Command: truy cập clipboard (OSC 52), trạng thái tab, chỉ báo tiến trình iTerm2, bao bọc multiplexer tmux/screen (DCS passthrough cho các chuỗi cần đi qua ranh giới multiplexer)
+- **sgr.ts** -- Select Graphic Rendition: hệ thống mã style ANSI (màu sắc, đậm, nghiêng, gạch dưới, đảo ngược)
+- **tokenize.ts** -- Tokenizer có trạng thái để phát hiện ranh giới escape sequence
 
-The multiplexer wrapping deserves a note. When Claude Code runs inside tmux, certain escape sequences (like Kitty keyboard protocol negotiation) must pass through to the outer terminal. tmux uses DCS passthrough (`ESC P ... ST`) to forward sequences it does not understand. The `wrapForMultiplexer` function in `osc.ts` detects the multiplexer environment and wraps sequences appropriately. Without this, Kitty keyboard mode would silently fail inside tmux, and the user would never know why their Ctrl+Shift bindings stopped working.
+Bao bọc multiplexer xứng đáng được ghi chú. Khi Claude Code chạy bên trong tmux, một số escape sequence (như thương lượng giao thức Kitty keyboard) phải đi qua terminal bên ngoài. tmux sử dụng DCS passthrough (`ESC P ... ST`) để chuyển tiếp các chuỗi nó không hiểu. Hàm `wrapForMultiplexer` trong `osc.ts` phát hiện môi trường multiplexer và bao bọc các chuỗi phù hợp. Không có điều này, chế độ Kitty keyboard sẽ thất bại lặng lẽ bên trong tmux, và người dùng sẽ không bao giờ biết tại sao binding Ctrl+Shift của họ ngừng hoạt động.
 
-### The Event System
+### Hệ Thống Event
 
-The `ink/events/` directory implements a browser-compatible event system with seven event types: `KeyboardEvent`, `ClickEvent`, `FocusEvent`, `InputEvent`, `TerminalFocusEvent`, and base `TerminalEvent`. Each carries `target`, `currentTarget`, `eventPhase`, and supports `stopPropagation()`, `stopImmediatePropagation()`, and `preventDefault()`.
+Thư mục `ink/events/` triển khai một hệ thống event tương thích trình duyệt với bảy kiểu event: `KeyboardEvent`, `ClickEvent`, `FocusEvent`, `InputEvent`, `TerminalFocusEvent`, và `TerminalEvent` cơ sở. Mỗi loại mang `target`, `currentTarget`, `eventPhase`, và hỗ trợ `stopPropagation()`, `stopImmediatePropagation()`, và `preventDefault()`.
 
-The `InputEvent` wrapping `ParsedKey` exists for backward compatibility with the legacy `EventEmitter` path, which older components may still use. New components use the DOM-style keyboard event dispatch with capture/bubble phases. Both paths fire from the same parsed key, so they are always consistent -- a key that arrives on stdin produces exactly one `ParsedKey`, which spawns both an `InputEvent` (for legacy listeners) and a `KeyboardEvent` (for DOM-style dispatch). This dual-path design allows incremental migration from the EventEmitter pattern to the DOM event pattern without breaking existing components.
+`InputEvent` bao bọc `ParsedKey` tồn tại để tương thích ngược với đường dẫn `EventEmitter` cũ, mà các component cũ hơn vẫn có thể sử dụng. Các component mới sử dụng dispatch event keyboard kiểu DOM với các giai đoạn capture/bubble. Cả hai đường dẫn đều kích hoạt từ cùng một phím đã phân tích, vì vậy chúng luôn nhất quán -- một phím đến trên stdin tạo ra chính xác một `ParsedKey`, sinh ra cả một `InputEvent` (cho listener cũ) và một `KeyboardEvent` (cho dispatch kiểu DOM). Thiết kế hai đường dẫn này cho phép di chuyển dần dần từ mẫu EventEmitter sang mẫu DOM event mà không phá vỡ các component hiện có.
 
 ---
 
-## The Keybinding System
+## Hệ Thống Keybinding
 
-The keybinding system separates three concerns that are often tangled together: what key triggers what action (bindings), what happens when an action fires (handlers), and which bindings are active right now (contexts).
+Hệ thống keybinding tách biệt ba mối quan tâm thường bị rối với nhau: phím nào kích hoạt hành động nào (binding), điều gì xảy ra khi hành động kích hoạt (handler), và binding nào đang hoạt động bây giờ (context).
 
-### Bindings: Declarative Configuration
+### Binding: Cấu Hình Khai Báo
 
-Default bindings are defined in `defaultBindings.ts` as an array of `KeybindingBlock` objects, each scoped to a context:
+Các binding mặc định được định nghĩa trong `defaultBindings.ts` như một mảng các đối tượng `KeybindingBlock`, mỗi đối tượng được giới hạn đến một context:
 
 ```typescript
 export const DEFAULT_BINDINGS: KeybindingBlock[] = [
@@ -177,91 +177,91 @@ export const DEFAULT_BINDINGS: KeybindingBlock[] = [
       'ctrl+x ctrl+e': 'chat:externalEditor',
     },
   },
-  // ... 14 more contexts
+  // ... 14 context khác
 ]
 ```
 
-Platform-specific bindings are handled at definition time. Image paste is `ctrl+v` on macOS/Linux but `alt+v` on Windows (where `ctrl+v` is system paste). Mode cycling is `shift+tab` on terminals with VT mode support but `meta+m` on Windows Terminal without it. Feature-flagged bindings (quick search, voice mode, terminal panel) are conditionally included.
+Các binding đặc thù theo nền tảng được xử lý tại thời điểm định nghĩa. Dán hình ảnh là `ctrl+v` trên macOS/Linux nhưng `alt+v` trên Windows (nơi `ctrl+v` là dán hệ thống). Chuyển đổi chế độ là `shift+tab` trên terminal có hỗ trợ VT mode nhưng `meta+m` trên Windows Terminal không có nó. Các binding được đánh dấu tính năng (quick search, voice mode, terminal panel) được bao gồm có điều kiện.
 
-Users can override any binding via `~/.claude/keybindings.json`. The parser accepts modifier aliases (`ctrl`/`control`, `alt`/`opt`/`option`, `cmd`/`command`/`super`/`win`), key aliases (`esc` -> `escape`, `return` -> `enter`), chord notation (space-separated steps like `ctrl+k ctrl+s`), and null actions to unbind default keys. A null action is not the same as not defining a binding -- it explicitly blocks the default binding from firing, which is important for users who want to reclaim a key for their terminal's use.
+Người dùng có thể ghi đè bất kỳ binding nào qua `~/.claude/keybindings.json`. Parser chấp nhận các bí danh modifier (`ctrl`/`control`, `alt`/`opt`/`option`, `cmd`/`command`/`super`/`win`), bí danh phím (`esc` -> `escape`, `return` -> `enter`), ký hiệu chord (các bước cách nhau bằng dấu cách như `ctrl+k ctrl+s`), và hành động null để bỏ ràng buộc phím mặc định. Hành động null không giống với không định nghĩa binding -- nó chặn rõ ràng binding mặc định không được kích hoạt, điều quan trọng cho người dùng muốn lấy lại một phím để terminal sử dụng.
 
-### Contexts: 16 Scopes of Activity
+### Context: 16 Phạm Vi Hoạt Động
 
-Each context represents a mode of interaction where a specific set of bindings applies:
+Mỗi context đại diện cho một chế độ tương tác nơi một tập hợp binding cụ thể áp dụng:
 
-| Context | When Active |
+| Context | Khi Nào Hoạt Động |
 |---------|------------|
-| Global | Always |
-| Chat | Prompt input is focused |
-| Autocomplete | Completion menu is visible |
-| Confirmation | Permission dialog is showing |
-| Scroll | Alt-screen with scrollable content |
-| Transcript | Read-only transcript viewer |
-| HistorySearch | Reverse history search (ctrl+r) |
-| Task | A background task is running |
-| Help | Help overlay is displayed |
-| MessageSelector | Rewind dialog |
-| MessageActions | Message cursor navigation |
-| DiffDialog | Diff viewer |
-| Select | Generic selection list |
-| Settings | Config panel |
-| Tabs | Tab navigation |
-| Footer | Footer indicators |
+| Global | Luôn luôn |
+| Chat | Input prompt đang được focus |
+| Autocomplete | Menu hoàn thành đang hiển thị |
+| Confirmation | Dialog phân quyền đang hiển thị |
+| Scroll | Alt-screen với nội dung có thể cuộn |
+| Transcript | Trình xem transcript chỉ đọc |
+| HistorySearch | Tìm kiếm lịch sử ngược (ctrl+r) |
+| Task | Một tác vụ nền đang chạy |
+| Help | Overlay trợ giúp đang hiển thị |
+| MessageSelector | Dialog rewind |
+| MessageActions | Điều hướng cursor tin nhắn |
+| DiffDialog | Trình xem diff |
+| Select | Danh sách lựa chọn tổng quát |
+| Settings | Panel cấu hình |
+| Tabs | Điều hướng tab |
+| Footer | Chỉ báo footer |
 
-When a key arrives, the resolver builds a context list from the currently active contexts (determined by React component state), deduplicates it preserving priority order, and searches for a matching binding. The last matching binding wins -- this is how user overrides take precedence over defaults. The context list is rebuilt on every keystroke (it is cheap: array concatenation and deduplication of at most 16 strings), so context changes take effect immediately without any subscription or listener mechanism.
+Khi một phím đến, resolver xây dựng danh sách context từ các context hiện đang hoạt động (được xác định bởi trạng thái React component), loại bỏ trùng lặp với thứ tự ưu tiên được bảo toàn, và tìm kiếm một binding phù hợp. Binding cuối cùng phù hợp thắng -- đây là cách ghi đè của người dùng được ưu tiên so với mặc định. Danh sách context được xây dựng lại trên mỗi lần nhấn phím (nó rẻ: nối mảng và loại bỏ trùng lặp của nhiều nhất 16 chuỗi), vì vậy thay đổi context có hiệu lực ngay lập tức mà không cần bất kỳ cơ chế subscription hay listener nào.
 
-The context design handles a tricky interaction pattern: nested modals. When a permission dialog appears during a running task, both `Confirmation` and `Task` contexts might be active. The `Confirmation` context takes priority (it is registered later in the component tree), so `y` triggers "approve" rather than any task-level binding. When the dialog closes, the `Confirmation` context deactivates and `Task` bindings resume. This stacking behavior emerges naturally from the context list's priority ordering -- no special modal-handling code is needed.
+Thiết kế context xử lý một mẫu tương tác khó: modal lồng nhau. Khi một dialog phân quyền xuất hiện trong khi một tác vụ đang chạy, cả context `Confirmation` và `Task` có thể đang hoạt động. Context `Confirmation` được ưu tiên (nó được đăng ký sau trong cây component), vì vậy `y` kích hoạt "phê duyệt" thay vì bất kỳ binding cấp task nào. Khi dialog đóng, context `Confirmation` ngừng hoạt động và binding `Task` tiếp tục. Hành vi xếp chồng này nổi lên tự nhiên từ thứ tự ưu tiên của danh sách context -- không cần code xử lý modal đặc biệt nào.
 
-### Reserved Shortcuts
+### Phím Tắt Dành Riêng
 
-Not everything can be rebound. The system enforces three tiers of reservation:
+Không phải mọi thứ đều có thể được ràng buộc lại. Hệ thống thực thi ba cấp độ dành riêng:
 
-**Non-rebindable** (hardcoded behavior): `ctrl+c` (interrupt/exit), `ctrl+d` (exit), `ctrl+m` (identical to Enter in all terminals -- rebinding it would break Enter).
+**Không thể ràng buộc lại** (hành vi hardcoded): `ctrl+c` (ngắt/thoát), `ctrl+d` (thoát), `ctrl+m` (giống với Enter trong tất cả terminal -- ràng buộc lại nó sẽ phá vỡ Enter).
 
-**Terminal-reserved** (warnings): `ctrl+z` (SIGTSTP), `ctrl+\` (SIGQUIT). These can technically be bound, but the terminal will intercept them before the application sees them in most configurations.
+**Dành cho terminal** (cảnh báo): `ctrl+z` (SIGTSTP), `ctrl+\` (SIGQUIT). Về mặt kỹ thuật có thể được ràng buộc, nhưng terminal sẽ chặn chúng trước khi ứng dụng thấy chúng trong hầu hết cấu hình.
 
-**macOS-reserved** (errors): `cmd+c`, `cmd+v`, `cmd+x`, `cmd+q`, `cmd+w`, `cmd+tab`, `cmd+space`. The OS intercepts these before they reach the terminal. Binding them would create a shortcut that never fires.
+**Dành cho macOS** (lỗi): `cmd+c`, `cmd+v`, `cmd+x`, `cmd+q`, `cmd+w`, `cmd+tab`, `cmd+space`. OS chặn chúng trước khi chúng đến terminal. Việc ràng buộc chúng sẽ tạo ra một phím tắt không bao giờ kích hoạt.
 
-### The Resolution Flow
+### Luồng Giải Quyết
 
-When a key arrives, the resolution path is:
+Khi một phím đến, đường dẫn giải quyết là:
 
-1. Build the context list: the component's registered active contexts plus Global, deduplicated with priority preserved
-2. Call `resolveKeyWithChordState(input, key, contexts)` against the merged binding table
-3. On `match`: clear any pending chord, call the handler, `stopImmediatePropagation()` on the event
-4. On `chord_started`: save the pending keystrokes, stop propagation, start the chord timeout
-5. On `chord_cancelled`: clear the pending chord, let the event fall through
-6. On `unbound`: clear the chord -- this is an explicit unbinding (user set the action to `null`), so propagation is stopped but no handler runs
-7. On `none`: fall through to other handlers
+1. Xây dựng danh sách context: các context đang hoạt động đã đăng ký của component cộng với Global, được loại bỏ trùng lặp với ưu tiên được bảo toàn
+2. Gọi `resolveKeyWithChordState(input, key, contexts)` với bảng binding đã hợp nhất
+3. Với `match`: xóa bất kỳ chord đang chờ, gọi handler, `stopImmediatePropagation()` trên event
+4. Với `chord_started`: lưu các phím đang chờ, dừng propagation, bắt đầu chord timeout
+5. Với `chord_cancelled`: xóa chord đang chờ, để event đi qua
+6. Với `unbound`: xóa chord -- đây là unbinding rõ ràng (người dùng đặt hành động thành `null`), vì vậy propagation bị dừng nhưng không có handler nào chạy
+7. Với `none`: đi qua các handler khác
 
-The "last wins" resolution strategy means that if both the default bindings and user bindings define `ctrl+k` in the `Chat` context, the user's binding takes precedence. This is evaluated at match time by iterating bindings in definition order and keeping the last match, rather than building an override map at load time. The advantage: context-specific overrides compose naturally. A user can override `enter` in `Chat` without affecting `enter` in `Confirmation`.
+Chiến lược giải quyết "cuối cùng thắng" có nghĩa là nếu cả binding mặc định và binding người dùng đều định nghĩa `ctrl+k` trong context `Chat`, binding của người dùng được ưu tiên. Điều này được đánh giá tại thời điểm khớp bằng cách lặp qua các binding theo thứ tự định nghĩa và giữ kết quả khớp cuối cùng, thay vì xây dựng bản đồ ghi đè khi tải. Lợi thế: ghi đè đặc thù context được kết hợp tự nhiên. Người dùng có thể ghi đè `enter` trong `Chat` mà không ảnh hưởng đến `enter` trong `Confirmation`.
 
 ---
 
-## Chord Support
+## Hỗ Trợ Chord
 
-The `ctrl+x ctrl+k` binding is a chord: two keystrokes that together form a single action. The resolver manages this with a state machine.
+Binding `ctrl+x ctrl+k` là một chord: hai phím cùng nhau tạo thành một hành động duy nhất. Resolver quản lý điều này với một máy trạng thái.
 
-When a key arrives:
+Khi một phím đến:
 
-1. The resolver appends it to any pending chord prefix
-2. It checks whether any binding's chord starts with this prefix. If so, it returns `chord_started` and saves the pending keystrokes
-3. If the full chord matches a binding exactly, it returns `match` and clears the pending state
-4. If the chord prefix matches nothing, it returns `chord_cancelled`
+1. Resolver thêm nó vào bất kỳ tiền tố chord đang chờ nào
+2. Nó kiểm tra xem chord của binding nào bắt đầu với tiền tố này. Nếu có, nó trả về `chord_started` và lưu các phím đang chờ
+3. Nếu chord đầy đủ khớp chính xác với một binding, nó trả về `match` và xóa trạng thái đang chờ
+4. Nếu tiền tố chord không khớp với gì, nó trả về `chord_cancelled`
 
-A `ChordInterceptor` component intercepts all input during the chord wait state. It has a 1000ms timeout -- if the second keystroke does not arrive within a second, the chord is cancelled and the first keystroke is discarded. The `KeybindingContext` provides a `pendingChordRef` for synchronous access to the pending state, avoiding React state update delays that could cause the second keystroke to be processed before the first one's state update completes.
+Một component `ChordInterceptor` chặn tất cả input trong trạng thái chờ chord. Nó có timeout 1000ms -- nếu phím thứ hai không đến trong vòng một giây, chord bị hủy và phím đầu tiên bị loại bỏ. `KeybindingContext` cung cấp `pendingChordRef` để truy cập đồng bộ vào trạng thái đang chờ, tránh độ trễ cập nhật trạng thái React có thể khiến phím thứ hai được xử lý trước khi cập nhật trạng thái của phím đầu tiên hoàn thành.
 
-The chord design avoids shadowing readline editing keys. Without chords, the keybinding for "kill agents" might be `ctrl+k` -- but that is readline's "kill to end of line," which users expect in a terminal text input. By using `ctrl+x` as a prefix (matching readline's own chord prefix convention), the system gets a namespace of bindings that do not conflict with single-key editing shortcuts.
+Thiết kế chord tránh che khuất các phím chỉnh sửa readline. Không có chord, keybinding cho "kill agents" có thể là `ctrl+k` -- nhưng đó là "kill to end of line" của readline, mà người dùng mong đợi trong một terminal text input. Bằng cách sử dụng `ctrl+x` làm tiền tố (phù hợp với quy ước tiền tố chord của readline), hệ thống có được một không gian tên của các binding không xung đột với các phím tắt chỉnh sửa một phím.
 
-The implementation handles an edge case that most chord systems miss: what happens when the user presses `ctrl+x` but then types a character that is not part of any chord? Without careful handling, that character would be swallowed -- the chord interceptor consumed the input, the chord was cancelled, and the character is gone. Claude Code's `ChordInterceptor` returns `chord_cancelled` in this case, which causes the pending input to be discarded but allows the non-matching character to fall through to normal input processing. The character is not lost; only the chord prefix is discarded. This matches the behavior users expect from Emacs-style chord prefixes.
+Triển khai xử lý một trường hợp biên mà hầu hết các hệ thống chord bỏ lỡ: điều gì xảy ra khi người dùng nhấn `ctrl+x` nhưng sau đó gõ một ký tự không thuộc bất kỳ chord nào? Không có xử lý cẩn thận, ký tự đó sẽ bị nuốt -- chord interceptor đã tiêu thụ input, chord bị hủy, và ký tự biến mất. `ChordInterceptor` của Claude Code trả về `chord_cancelled` trong trường hợp này, khiến input đang chờ bị loại bỏ nhưng cho phép ký tự không khớp đi qua xử lý input bình thường. Ký tự không bị mất; chỉ tiền tố chord bị loại bỏ. Điều này phù hợp với hành vi người dùng mong đợi từ tiền tố chord kiểu Emacs.
 
 ---
 
 ## Vim Mode
 
-### The State Machine
+### Máy Trạng Thái
 
-The vim implementation is a pure state machine with exhaustive type checking. The types are the documentation:
+Triển khai vim là một máy trạng thái thuần túy với kiểm tra kiểu toàn diện. Các kiểu là tài liệu:
 
 ```typescript
 export type VimState =
@@ -282,11 +282,11 @@ export type CommandState =
   | { type: 'indent'; dir: '>' | '<'; count: number }
 ```
 
-This is a discriminated union with 12 variants. TypeScript's exhaustive checking ensures that every `switch` statement on `CommandState.type` handles all 12 cases. Adding a new state to the union causes every incomplete switch to produce a compile error. The state machine cannot have dead states or missing transitions -- the type system forbids it.
+Đây là một discriminated union với 12 biến thể. Kiểm tra toàn diện của TypeScript đảm bảo rằng mọi câu lệnh `switch` trên `CommandState.type` xử lý tất cả 12 trường hợp. Thêm một trạng thái mới vào union khiến mỗi switch không đầy đủ tạo ra lỗi biên dịch. Máy trạng thái không thể có các trạng thái chết hoặc chuyển tiếp bị thiếu -- hệ thống kiểu cấm điều đó.
 
-Notice how each state carries exactly the data needed for the next transition. The `operator` state knows which operator (`op`) and the preceding count. The `operatorCount` state adds the digit accumulator (`digits`). The `operatorTextObj` state adds the scope (`inner` or `around`). No state carries data it does not need. This is not just good taste -- it prevents an entire class of bugs where a handler reads stale data from a previous command. If you are in the `find` state, you have a `FindType` and a `count`. You do not have an operator, because no operator is pending. The type makes the impossible state unrepresentable.
+Lưu ý cách mỗi trạng thái mang chính xác dữ liệu cần thiết cho chuyển tiếp tiếp theo. Trạng thái `operator` biết operator nào (`op`) và count trước đó. Trạng thái `operatorCount` thêm bộ tích lũy chữ số (`digits`). Trạng thái `operatorTextObj` thêm scope (`inner` hoặc `around`). Không trạng thái nào mang dữ liệu không cần. Đây không chỉ là sở thích tốt -- nó ngăn một lớp toàn bộ lỗi nơi handler đọc dữ liệu cũ từ lệnh trước. Nếu bạn đang ở trạng thái `find`, bạn có một `FindType` và một `count`. Bạn không có operator, vì không có operator nào đang chờ. Kiểu làm cho trạng thái không thể trở nên không thể biểu diễn.
 
-The state diagram tells the story:
+Sơ đồ trạng thái kể câu chuyện:
 
 ```mermaid
 stateDiagram-v2
@@ -300,163 +300,163 @@ stateDiagram-v2
 
     count --> operator: d/c/y
     count --> find: f/F/t/T
-    count --> idle: motion executes
+    count --> idle: motion thực thi
 
-    operator --> idle: motion executes (dw, d$)
-    operator --> idle: self-repeat (dd)
+    operator --> idle: motion thực thi (dw, d$)
+    operator --> idle: tự lặp lại (dd)
     operator --> operatorCount: 2-9
     operator --> operatorTextObj: i/a
     operator --> operatorFind: f/F/t/T
 
-    operatorCount --> idle: motion executes (d2w)
-    operatorTextObj --> idle: object executes (di")
-    operatorFind --> idle: char executes (dfa)
+    operatorCount --> idle: motion thực thi (d2w)
+    operatorTextObj --> idle: object thực thi (di")
+    operatorFind --> idle: ký tự thực thi (dfa)
 
-    find --> idle: char found/not found
+    find --> idle: ký tự tìm thấy/không tìm thấy
     g_prefix --> idle: gg, gj, gk
-    replace --> idle: replacement char
-    indent --> idle: repeat (>>, <<)
+    replace --> idle: ký tự thay thế
+    indent --> idle: lặp lại (>>, <<)
 ```
 
-From `idle`, pressing `d` enters the `operator` state. From `operator`, pressing `w` executes `delete` with the `w` motion. Pressing `d` again (`dd`) triggers a line deletion. Pressing `2` enters `operatorCount`, so `d2w` becomes "delete the next 2 words." Pressing `i` enters `operatorTextObj`, so `di"` becomes "delete inside quotes." Every intermediate state carries exactly the context needed for the next transition -- no more, no less.
+Từ `idle`, nhấn `d` vào trạng thái `operator`. Từ `operator`, nhấn `w` thực thi `delete` với motion `w`. Nhấn `d` lần nữa (`dd`) kích hoạt xóa dòng. Nhấn `2` vào `operatorCount`, vì vậy `d2w` trở thành "xóa 2 từ tiếp theo." Nhấn `i` vào `operatorTextObj`, vì vậy `di"` trở thành "xóa bên trong dấu nháy kép." Mọi trạng thái trung gian mang chính xác ngữ cảnh cần thiết cho chuyển tiếp tiếp theo -- không hơn, không kém.
 
-### Transitions as Pure Functions
+### Chuyển Tiếp Như Hàm Thuần Túy
 
-The `transition()` function dispatches on the current state type to one of 10 handler functions. Each returns a `TransitionResult`:
+Hàm `transition()` dispatch trên kiểu trạng thái hiện tại đến một trong 10 hàm handler. Mỗi hàm trả về một `TransitionResult`:
 
 ```typescript
 type TransitionResult = {
-  next?: CommandState;    // New state (omitted = stay in current)
-  execute?: () => void;   // Side effect (omitted = no action yet)
+  next?: CommandState;    // Trạng thái mới (bỏ qua = ở trạng thái hiện tại)
+  execute?: () => void;   // Side effect (bỏ qua = chưa có hành động)
 }
 ```
 
-Side effects are returned, not executed. The transition function is pure -- given a state and a key, it returns the next state and optionally a closure that performs the action. The caller decides when to run the effect. This makes the state machine trivially testable: feed it states and keys, assert on the returned states, ignore the closures. It also means the transition function has no dependencies on the editor state, the cursor position, or the buffer content. Those details are captured by the closure at creation time, not consumed by the state machine at transition time.
+Side effect được trả về, không được thực thi. Hàm transition là thuần túy -- với một trạng thái và một phím, nó trả về trạng thái tiếp theo và tùy chọn một closure thực hiện hành động. Người gọi quyết định khi nào chạy effect. Điều này làm cho máy trạng thái có thể kiểm tra tầm thường: cung cấp cho nó các trạng thái và phím, khẳng định trên các trạng thái được trả về, bỏ qua các closure. Nó cũng có nghĩa là hàm transition không có phụ thuộc vào trạng thái editor, vị trí cursor, hay nội dung bộ đệm. Những chi tiết đó được capture bởi closure tại thời điểm tạo, không được tiêu thụ bởi máy trạng thái tại thời điểm chuyển tiếp.
 
-The `fromIdle` handler is the entry point and covers the full vim vocabulary:
+Handler `fromIdle` là điểm vào và bao gồm toàn bộ từ vựng vim:
 
-- **Count prefix**: `1-9` enters the `count` state, accumulating digits. `0` is special -- it is the "start of line" motion, not a count digit, unless digits have already been accumulated
-- **Operators**: `d`, `c`, `y` enter the `operator` state, waiting for a motion or text object to define the range
-- **Find**: `f`, `F`, `t`, `T` enter the `find` state, waiting for a character to search for
-- **G-prefix**: `g` enters the `g` state for composite commands (`gg`, `gj`, `gk`)
-- **Replace**: `r` enters the `replace` state, waiting for the replacement character
-- **Indent**: `>`, `<` enter the `indent` state (for `>>` and `<<`)
-- **Simple motions**: `h/j/k/l/w/b/e/W/B/E/0/^/$` execute immediately, moving the cursor
-- **Immediate commands**: `x` (delete char), `~` (toggle case), `J` (join lines), `p/P` (paste), `D/C/Y` (operator shortcuts), `G` (go to end), `.` (dot-repeat), `;/,` (find repeat), `u` (undo), `i/I/a/A/o/O` (enter insert mode)
+- **Tiền tố Count**: `1-9` vào trạng thái `count`, tích lũy chữ số. `0` là đặc biệt -- đó là motion "đầu dòng", không phải chữ số count, trừ khi đã tích lũy chữ số
+- **Operator**: `d`, `c`, `y` vào trạng thái `operator`, chờ một motion hoặc text object để định nghĩa phạm vi
+- **Find**: `f`, `F`, `t`, `T` vào trạng thái `find`, chờ một ký tự để tìm kiếm
+- **G-prefix**: `g` vào trạng thái `g` cho các lệnh composite (`gg`, `gj`, `gk`)
+- **Replace**: `r` vào trạng thái `replace`, chờ ký tự thay thế
+- **Indent**: `>`, `<` vào trạng thái `indent` (cho `>>` và `<<`)
+- **Motion đơn giản**: `h/j/k/l/w/b/e/W/B/E/0/^/$` thực thi ngay lập tức, di chuyển cursor
+- **Lệnh tức thì**: `x` (xóa ký tự), `~` (chuyển đổi chữ hoa/thường), `J` (nối dòng), `p/P` (dán), `D/C/Y` (phím tắt operator), `G` (đến cuối), `.` (dot-repeat), `;/,` (lặp lại find), `u` (undo), `i/I/a/A/o/O` (vào insert mode)
 
-### Motions, Operators, and Text Objects
+### Motion, Operator, và Text Object
 
-**Motions** are pure functions mapping a key to a cursor position. `resolveMotion(key, cursor, count)` applies the motion `count` times, short-circuiting if the cursor stops moving (you cannot move left past column 0). This short-circuit is important for `3w` at the end of a line -- it stops at the last word rather than wrapping or erroring.
+**Motion** là các hàm thuần túy ánh xạ một phím đến một vị trí cursor. `resolveMotion(key, cursor, count)` áp dụng motion `count` lần, dừng sớm nếu cursor ngừng di chuyển (bạn không thể di chuyển trái qua cột 0). Dừng sớm này quan trọng cho `3w` ở cuối dòng -- nó dừng ở từ cuối cùng thay vì bao quanh hoặc báo lỗi.
 
-Motions are classified by how they interact with operators:
+Motion được phân loại theo cách chúng tương tác với operator:
 
-- **Exclusive** (default) -- the character at the destination is NOT included in the range. `dw` deletes up to but not including the first character of the next word
-- **Inclusive** (`e`, `E`, `$`) -- the character at the destination IS included. `de` deletes through the last character of the current word
-- **Linewise** (`j`, `k`, `G`, `gg`, `gj`, `gk`) -- when used with operators, the range extends to cover full lines. `dj` deletes the current line and the one below, not just the characters between the two cursor positions
+- **Exclusive** (mặc định) -- ký tự tại đích KHÔNG được bao gồm trong phạm vi. `dw` xóa đến nhưng không bao gồm ký tự đầu tiên của từ tiếp theo
+- **Inclusive** (`e`, `E`, `$`) -- ký tự tại đích ĐƯỢC bao gồm. `de` xóa qua ký tự cuối cùng của từ hiện tại
+- **Linewise** (`j`, `k`, `G`, `gg`, `gj`, `gk`) -- khi được sử dụng với operator, phạm vi mở rộng để bao gồm các dòng đầy đủ. `dj` xóa dòng hiện tại và dòng dưới, không chỉ các ký tự giữa hai vị trí cursor
 
-**Operators** apply to a range. `delete` removes text and saves it to the register. `change` removes text and enters insert mode. `yank` copies to the register without modification. The `cw`/`cW` special case follows vim convention: change-word goes to the end of the current word, not the start of the next word (unlike `dw`).
+**Operator** áp dụng cho một phạm vi. `delete` xóa văn bản và lưu vào register. `change` xóa văn bản và vào insert mode. `yank` sao chép vào register mà không sửa đổi. Trường hợp đặc biệt `cw`/`cW` tuân theo quy ước vim: change-word đến cuối từ hiện tại, không phải đầu từ tiếp theo (không giống `dw`).
 
-One interesting edge case: `[Image #N]` chip snapping. When a word motion lands inside an image reference chip (rendered as a single visual unit in the terminal), the range extends to cover the entire chip. This prevents partial deletions of what the user perceives as an atomic element -- you cannot delete half of `[Image #3]` because the motion system treats the entire chip as a single word.
+Một trường hợp biên thú vị: snap chip `[Image #N]`. Khi một word motion đến bên trong một chip tham chiếu hình ảnh (được hiển thị như một đơn vị trực quan duy nhất trong terminal), phạm vi mở rộng để bao gồm toàn bộ chip. Điều này ngăn các lần xóa một phần của những gì người dùng nhận thức là một phần tử nguyên tử -- bạn không thể xóa một nửa `[Image #3]` vì hệ thống motion coi toàn bộ chip như một từ duy nhất.
 
-Additional commands cover the full expected vim vocabulary: `x` (delete character), `r` (replace character), `~` (toggle case), `J` (join lines), `p`/`P` (paste with linewise/characterwise awareness), `>>` / `<<` (indent/outdent with 2-space stops), `o`/`O` (open line below/above and enter insert mode).
+Các lệnh bổ sung bao gồm toàn bộ từ vựng vim mong đợi: `x` (xóa ký tự), `r` (thay thế ký tự), `~` (chuyển đổi chữ hoa/thường), `J` (nối dòng), `p`/`P` (dán với nhận thức linewise/characterwise), `>>` / `<<` (thụt lề/bỏ thụt lề với điểm dừng 2-space), `o`/`O` (mở dòng dưới/trên và vào insert mode).
 
-**Text objects** find boundaries around the cursor. They answer the question: "what is the 'thing' the cursor is inside?"
+**Text object** tìm ranh giới xung quanh cursor. Chúng trả lời câu hỏi: "'thứ' cursor đang ở trong là gì?"
 
-Word objects (`iw`, `aw`, `iW`, `aW`) segment text into graphemes, classify each as word-character, whitespace, or punctuation, and expand the selection to the word boundary. The `i` (inner) variant selects just the word. The `a` (around) variant includes surrounding whitespace -- trailing whitespace preferred, falling back to leading if at line end. The uppercase variants (`W`, `aW`) treat any non-whitespace sequence as a word, ignoring punctuation boundaries.
+Các word object (`iw`, `aw`, `iW`, `aW`) phân đoạn văn bản thành grapheme, phân loại mỗi ký tự là word-character, khoảng trắng, hoặc dấu câu, và mở rộng lựa chọn đến ranh giới từ. Biến thể `i` (inner) chỉ chọn từ. Biến thể `a` (around) bao gồm khoảng trắng xung quanh -- khoảng trắng theo sau được ưu tiên, dự phòng sang khoảng trắng trước nếu ở cuối dòng. Các biến thể chữ hoa (`W`, `aW`) coi bất kỳ chuỗi không có khoảng trắng nào là một từ, bỏ qua ranh giới dấu câu.
 
-Quote objects (`i"`, `a"`, `i'`, `a'`, `` i` ``, `` a` ``) find paired quotes on the current line. Pairs are matched in order (first and second quote form a pair, third and fourth form the next pair, etc.). If the cursor is between the first and second quote, that is the match. The `a` variant includes the quote characters; the `i` variant excludes them.
+Các quote object (`i"`, `a"`, `i'`, `a'`, `` i` ``, `` a` ``) tìm các dấu nháy ghép đôi trên dòng hiện tại. Các cặp được khớp theo thứ tự (dấu nháy đầu tiên và thứ hai tạo thành một cặp, dấu nháy thứ ba và thứ tư tạo thành cặp tiếp theo, v.v.). Nếu cursor nằm giữa dấu nháy đầu tiên và thứ hai, đó là kết quả khớp. Biến thể `a` bao gồm các ký tự dấu nháy; biến thể `i` loại trừ chúng.
 
-Bracket objects (`ib`/`i(`, `ab`/`a(`, `i[`/`a[`, `iB`/`i{`/`aB`/`a{`, `i<`/`a<`) do depth-tracking search for matching delimiters. They search outward from the cursor, maintaining a nesting count, until they find the matching pair at depth zero. This correctly handles nested brackets -- `d i (` inside `foo((bar))` deletes `bar`, not `(bar)`.
+Các bracket object (`ib`/`i(`, `ab`/`a(`, `i[`/`a[`, `iB`/`i{`/`aB`/`a{`, `i<`/`a<`) thực hiện tìm kiếm theo dõi độ sâu cho các dấu phân cách phù hợp. Chúng tìm kiếm ra ngoài từ cursor, duy trì số lượng lồng nhau, cho đến khi tìm thấy cặp phù hợp ở độ sâu không. Điều này xử lý đúng dấu ngoặc lồng nhau -- `d i (` bên trong `foo((bar))` xóa `bar`, không phải `(bar)`.
 
-### Persistent State and Dot-Repeat
+### Trạng Thái Bền Vững và Dot-Repeat
 
-The vim mode maintains a `PersistentState` that survives across commands -- the "memory" that makes vim feel like vim:
+Vim mode duy trì một `PersistentState` tồn tại qua các lệnh -- "bộ nhớ" làm cho vim cảm thấy như vim:
 
 ```typescript
 interface PersistentState {
-  lastChange: RecordedChange;   // For dot-repeat
-  lastFind: { type: FindType; char: string };  // For ; and ,
-  register: string;             // Yank buffer
-  registerIsLinewise: boolean;  // Paste behavior flag
+  lastChange: RecordedChange;   // Cho dot-repeat
+  lastFind: { type: FindType; char: string };  // Cho ; và ,
+  register: string;             // Bộ đệm yank
+  registerIsLinewise: boolean;  // Flag hành vi dán
 }
 ```
 
-Every mutating command records itself as a `RecordedChange` -- a discriminated union covering insert, operator+motion, operator+textObj, operator+find, replace, delete-char, toggle-case, indent, open-line, and join. The `.` command replays `lastChange` from persistent state, using the recorded count, operator, and motion to reproduce the exact same edit at the current cursor position.
+Mọi lệnh đột biến tự ghi lại như một `RecordedChange` -- một discriminated union bao gồm insert, operator+motion, operator+textObj, operator+find, replace, delete-char, toggle-case, indent, open-line, và join. Lệnh `.` phát lại `lastChange` từ trạng thái bền vững, sử dụng count, operator, và motion đã ghi lại để tái tạo chính xác cùng chỉnh sửa tại vị trí cursor hiện tại.
 
-Find-repeat (`;` and `,`) uses `lastFind`. The `;` command repeats the last find in the same direction. The `,` command flips the direction: `f` becomes `F`, `t` becomes `T`, and vice versa. This means after `fa` (find next 'a'), `;` finds the next 'a' forward and `,` finds the next 'a' backward -- without the user having to remember which direction they were searching.
+Find-repeat (`;` và `,`) sử dụng `lastFind`. Lệnh `;` lặp lại find cuối cùng theo cùng hướng. Lệnh `,` đảo ngược hướng: `f` trở thành `F`, `t` trở thành `T`, và ngược lại. Điều này có nghĩa là sau `fa` (tìm 'a' tiếp theo), `;` tìm 'a' tiếp theo về phía trước và `,` tìm 'a' tiếp theo về phía sau -- mà người dùng không cần nhớ hướng họ đang tìm kiếm.
 
-The register tracks yanked and deleted text. When register content ends with `\n`, it is flagged as linewise, which changes paste behavior: `p` inserts below the current line (not after the cursor), and `P` inserts above. This distinction is invisible to the user but critical for the "delete a line, paste it somewhere else" workflow that vim users rely on constantly.
-
----
-
-## Virtual Scrolling
-
-Long Claude Code sessions produce long conversations. A heavy debugging session might generate 200+ messages, each containing markdown, code blocks, tool use results, and permission records. Without virtualization, React would maintain 200+ component subtrees in memory, each with its own state, effects, and memoization caches. The DOM tree would contain thousands of nodes. Yoga layout would visit all of them on every frame. The terminal would be unusable.
-
-The `VirtualMessageList` component solves this by rendering only the messages visible in the viewport plus a small buffer above and below. In a conversation with hundreds of messages, this is the difference between mounting 500 React subtrees (each with markdown parsing, syntax highlighting, and tool use blocks) and mounting 15.
-
-The component maintains:
-
-- **Height cache** per message, invalidated when terminal column count changes
-- **Jump handle** for transcript search navigation (jump to index, next/previous match)
-- **Search text extraction** with warm-cache support (pre-lowercase all messages when the user enters `/`)
-- **Sticky prompt tracking** -- when the user scrolls away from the input, their last prompt text appears at the top as context
-- **Message actions navigation** -- cursor-based message selection for the rewind feature
-
-The `useVirtualScroll` hook computes which messages to mount based on `scrollTop`, `viewportHeight`, and cumulative message heights. It maintains scroll clamp bounds on the `ScrollBox` to prevent blank screens when burst `scrollTo` calls race past React's async re-render -- a classic problem with virtualized lists where the scroll position can outrun the DOM update.
-
-The interaction between virtual scrolling and the markdown token cache is worth noting. When a message scrolls out of the viewport, its React subtree unmounts. When the user scrolls back, the subtree remounts. Without caching, this would mean re-parsing the markdown for every message the user scrolls past. The module-level LRU cache (500 entries, keyed by content hash) ensures that the expensive `marked.lexer()` call happens at most once per unique message content, regardless of how many times the component mounts and unmounts.
-
-The `ScrollBox` component itself provides an imperative API via `useImperativeHandle`:
-
-- `scrollTo(y)` -- absolute scroll, breaks sticky-scroll mode
-- `scrollBy(dy)` -- accumulates into `pendingScrollDelta`, drained by the renderer at a capped rate
-- `scrollToElement(el, offset)` -- defers position read to render time via `scrollAnchor`
-- `scrollToBottom()` -- re-enables sticky-scroll mode
-- `setClampBounds(min, max)` -- constrains the virtual scroll window
-
-All scroll mutations go directly to DOM node properties and schedule renders via microtask, bypassing React's reconciler. The `markScrollActivity()` call signals background intervals (spinners, timers) to skip their next tick, reducing event-loop contention during active scrolling. This is a cooperative scheduling pattern: the scroll path tells background work "I am in a latency-sensitive operation, please yield." Background intervals check this flag before scheduling their next tick and delay by one frame if scrolling is active. The result is consistently smooth scrolling even when multiple spinners and timers are running in the background.
+Register theo dõi văn bản đã yank và xóa. Khi nội dung register kết thúc bằng `\n`, nó được đánh dấu là linewise, thay đổi hành vi dán: `p` chèn bên dưới dòng hiện tại (không phải sau cursor), và `P` chèn bên trên. Sự phân biệt này vô hình với người dùng nhưng quan trọng cho luồng làm việc "xóa một dòng, dán nó ở nơi khác" mà người dùng vim phụ thuộc vào liên tục.
 
 ---
 
-## Apply This: Building a Context-Aware Keybinding System
+## Cuộn Ảo
 
-Claude Code's keybinding architecture offers a template for any application with modal input -- editors, IDEs, drawing tools, terminal multiplexers. The key insights:
+Các phiên Claude Code dài tạo ra các cuộc hội thoại dài. Một phiên debug nặng có thể tạo ra 200+ tin nhắn, mỗi tin nhắn chứa markdown, code block, kết quả sử dụng công cụ, và bản ghi phân quyền. Không có ảo hóa, React sẽ duy trì 200+ cây con component trong bộ nhớ, mỗi cây với trạng thái, effect, và bộ nhớ cache memoization của riêng nó. Cây DOM sẽ chứa hàng nghìn node. Yoga layout sẽ truy cập tất cả chúng trên mỗi frame. Terminal sẽ không thể sử dụng được.
 
-**Separate bindings from handlers.** Bindings are data (which key maps to which action name). Handlers are code (what happens when the action fires). Keeping them separate means bindings can be serialized to JSON for user customization, while handlers remain in the components that own the relevant state. A user can rebind `ctrl+k` to `chat:submit` without touching any component code.
+Component `VirtualMessageList` giải quyết điều này bằng cách chỉ render các tin nhắn hiển thị trong viewport cộng với một bộ đệm nhỏ ở trên và dưới. Trong một cuộc hội thoại với hàng trăm tin nhắn, đây là sự khác biệt giữa mount 500 cây con React (mỗi cây với phân tích markdown, highlight cú pháp, và block sử dụng công cụ) và mount 15.
 
-**Context as a first-class concept.** Instead of one flat keymap, define contexts that activate and deactivate based on application state. When a dialog opens, the `Confirmation` context activates and its bindings take precedence over `Chat` bindings. When the dialog closes, `Chat` bindings resume. This eliminates the conditional soup of `if (dialogOpen && key === 'y')` scattered through event handlers.
+Component duy trì:
 
-**Chord state as an explicit machine.** Multi-key sequences (chords) are not a special case of single-key bindings -- they are a different kind of binding that requires a state machine with timeout and cancellation semantics. Making this explicit (with a dedicated `ChordInterceptor` component and a `pendingChordRef`) prevents subtle bugs where the second keystroke of a chord is consumed by a different handler because React's state update had not yet propagated.
+- **Bộ nhớ cache chiều cao** cho mỗi tin nhắn, bị vô hiệu hóa khi số cột terminal thay đổi
+- **Jump handle** để điều hướng tìm kiếm transcript (nhảy đến chỉ mục, kết quả khớp tiếp theo/trước)
+- **Trích xuất văn bản tìm kiếm** với hỗ trợ warm-cache (làm chữ thường tất cả tin nhắn trước khi người dùng nhập `/`)
+- **Theo dõi sticky prompt** -- khi người dùng cuộn ra khỏi input, văn bản prompt cuối cùng của họ xuất hiện ở trên như ngữ cảnh
+- **Điều hướng message action** -- điều hướng lựa chọn tin nhắn dựa trên cursor cho tính năng rewind
 
-**Reserve early, warn clearly.** Identify keys that cannot be rebound (system shortcuts, terminal control characters) at definition time, not at resolution time. When a user tries to bind `ctrl+c`, show an error during configuration loading rather than silently accepting a binding that will never fire. This is the difference between a keybinding system that works and one that produces mysterious bug reports.
+Hook `useVirtualScroll` tính toán tin nhắn nào cần mount dựa trên `scrollTop`, `viewportHeight`, và chiều cao tin nhắn tích lũy. Nó duy trì giới hạn clamp cuộn trên `ScrollBox` để ngăn màn hình trống khi các lần gọi `scrollTo` nhanh vượt qua re-render bất đồng bộ của React -- một vấn đề cổ điển với danh sách ảo hóa nơi vị trí cuộn có thể vượt qua cập nhật DOM.
 
-**Design for terminal diversity.** Claude Code's keybinding system defines platform-specific alternatives at the binding level, not the handler level. Image paste is `ctrl+v` or `alt+v` depending on the OS. Mode cycling is `shift+tab` or `meta+m` depending on VT mode support. The handler for each action is the same regardless of which key triggers it. This means testing covers one code path per action, not one per platform-key combination. And when a new terminal quirk surfaces (Windows Terminal lacking VT mode before Node 24.2.0, for example), the fix is a single conditional in the binding definition, not a scattered set of `if (platform === 'windows')` checks in handler code.
+Sự tương tác giữa cuộn ảo và bộ nhớ cache token markdown đáng chú ý. Khi một tin nhắn cuộn ra khỏi viewport, cây con React của nó bị unmount. Khi người dùng cuộn lại, cây con remount. Không có caching, điều này sẽ có nghĩa là phân tích lại markdown cho mỗi tin nhắn mà người dùng cuộn qua. Bộ nhớ cache LRU cấp module (500 mục nhập, được khóa bởi hash nội dung) đảm bảo rằng lần gọi `marked.lexer()` tốn kém xảy ra nhiều nhất một lần cho mỗi nội dung tin nhắn duy nhất, bất kể component mount và unmount bao nhiêu lần.
 
-**Provide escape hatches.** The null-action unbinding mechanism is small but important. A user who runs Claude Code inside a terminal multiplexer might find that `ctrl+t` (toggle todos) conflicts with their multiplexer's tab-switching shortcut. By adding `{ "ctrl+t": null }` to their keybindings.json, they disable the binding entirely. The key press passes through to the multiplexer. Without null unbinding, the user's only option would be to rebind `ctrl+t` to some other action they do not want, or to reconfigure their multiplexer -- neither of which is a good experience.
+Component `ScrollBox` cung cấp một API imperative qua `useImperativeHandle`:
 
-The vim mode implementation adds one more lesson: **make the type system enforce your state machine**. The 12-variant `CommandState` union makes it impossible to forget a state in a switch statement. The `TransitionResult` type separates state changes from side effects, making the machine testable as a pure function. If your application has modal input, express the modes as a discriminated union and let the compiler verify exhaustiveness. The time spent defining the types pays for itself in eliminated runtime bugs.
+- `scrollTo(y)` -- cuộn tuyệt đối, phá vỡ chế độ sticky-scroll
+- `scrollBy(dy)` -- tích lũy vào `pendingScrollDelta`, được drain bởi renderer ở tốc độ có giới hạn
+- `scrollToElement(el, offset)` -- trì hoãn đọc vị trí đến thời điểm render qua `scrollAnchor`
+- `scrollToBottom()` -- bật lại chế độ sticky-scroll
+- `setClampBounds(min, max)` -- ràng buộc cửa sổ cuộn ảo
 
-Consider the alternative: a vim implementation using mutable state and imperative conditionals. The `fromOperator` handler would be a nest of `if (mode === 'operator' && pendingCount !== null && isDigit(key))` checks, with each branch mutating shared variables. Adding a new state (say, a macro-recording mode) would require auditing every branch to ensure the new state is handled. With a discriminated union, the compiler does the audit -- the PR that adds the new variant will not build until every switch statement handles it.
-
-This is the deeper lesson of Claude Code's input system: at every layer -- tokenizer, parser, keybinding resolver, vim state machine -- the architecture converts unstructured input into typed, exhaustively handled structures as early as possible. Raw bytes become `ParsedKey` at the parser boundary. `ParsedKey` becomes an action name at the keybinding boundary. The action name becomes a typed handler at the component boundary. Each conversion narrows the space of possible states, and each narrowing is enforced by TypeScript's type system. By the time a keystroke reaches application logic, the ambiguity is gone. There is no "what if the key is undefined?" There is no "what if the modifier combination is impossible?" The types have already forbidden those states from existing.
-
-The two chapters together tell one story. Chapter 13 showed how the rendering system eliminates unnecessary work -- blitting unchanged regions, interning repeated values, diffing at the cell level, tracking damage bounds. Chapter 14 showed how the input system eliminates ambiguity -- parsing five protocols into one type, resolving keys against contextual bindings, expressing modal state as exhaustive unions. The rendering system answers "how do you paint 24,000 cells 60 times per second?" The input system answers "how do you turn a byte stream into meaningful actions across a fragmented ecosystem?" Both answers follow the same principle: push complexity to the boundaries, where it can be handled once and correctly, so that everything downstream operates on clean, typed, well-bounded data. The terminal is chaos. The application is order. The boundary code does the hard work of converting one into the other.
+Tất cả đột biến cuộn đi trực tiếp đến thuộc tính node DOM và lên lịch render qua microtask, bỏ qua reconciler của React. Lần gọi `markScrollActivity()` báo hiệu cho các interval nền (spinner, timer) bỏ qua tick tiếp theo của chúng, giảm tranh chấp event-loop trong khi cuộn đang hoạt động. Đây là một mẫu lên lịch hợp tác: đường dẫn cuộn thông báo cho công việc nền "Tôi đang trong một hoạt động nhạy cảm với độ trễ, hãy nhường đường." Các interval nền kiểm tra flag này trước khi lên lịch tick tiếp theo và trì hoãn một frame nếu đang cuộn. Kết quả là cuộn mượt mà nhất quán ngay cả khi nhiều spinner và timer đang chạy nền.
 
 ---
 
-## Summary: Two Systems, One Design Philosophy
+## Áp Dụng Điều Này: Xây Dựng Hệ Thống Keybinding Nhận Biết Ngữ Cảnh
 
-Chapters 13 and 14 covered the two halves of the terminal interface: output and input. Despite their different concerns, both systems follow the same architectural principles.
+Kiến trúc keybinding của Claude Code cung cấp một mẫu cho bất kỳ ứng dụng nào có input modal -- editor, IDE, công cụ vẽ, terminal multiplexer. Những hiểu biết chính:
 
-**Interning and indirection.** The rendering system interns characters, styles, and hyperlinks into pools, replacing string comparisons with integer comparisons throughout the hot path. The input system interns escape sequences into structured `ParsedKey` objects at the parser boundary, replacing byte-level pattern matching with typed field access throughout the handler path.
+**Tách binding khỏi handler.** Binding là dữ liệu (phím nào ánh xạ đến tên hành động nào). Handler là code (điều gì xảy ra khi hành động kích hoạt). Giữ chúng tách biệt có nghĩa là binding có thể được serialize thành JSON để người dùng tùy chỉnh, trong khi handler ở lại trong các component sở hữu trạng thái liên quan. Người dùng có thể ràng buộc lại `ctrl+k` sang `chat:submit` mà không cần chạm vào bất kỳ code component nào.
 
-**Layered elimination of work.** The rendering system stacks five optimizations (dirty flags, blit, damage rectangles, cell-level diff, patch optimization) that each eliminate a category of unnecessary computation. The input system stacks three (tokenizer, protocol parser, keybinding resolver) that each eliminate a category of ambiguity.
+**Context như một khái niệm first-class.** Thay vì một keymap phẳng, định nghĩa các context kích hoạt và ngừng hoạt động dựa trên trạng thái ứng dụng. Khi một dialog mở ra, context `Confirmation` kích hoạt và các binding của nó được ưu tiên so với binding `Chat`. Khi dialog đóng, binding `Chat` tiếp tục. Điều này loại bỏ canh soup điều kiện của `if (dialogOpen && key === 'y')` rải rác qua các event handler.
 
-**Pure functions and typed state machines.** The vim mode is a pure state machine with typed transitions. The keybinding resolver is a pure function from (key, contexts, chord-state) to resolution-result. The rendering pipeline is a pure function from (DOM tree, previous screen) to (new screen, patches). Side effects happen at the boundaries -- writing to stdout, dispatching to React -- not in the core logic.
+**Trạng thái chord như một máy tường minh.** Chuỗi nhiều phím (chord) không phải là trường hợp đặc biệt của binding một phím -- chúng là một loại binding khác đòi hỏi một máy trạng thái với ngữ nghĩa timeout và hủy bỏ. Làm cho điều này tường minh (với một component `ChordInterceptor` chuyên dụng và `pendingChordRef`) ngăn các lỗi tinh vi nơi phím thứ hai của chord được tiêu thụ bởi một handler khác vì cập nhật trạng thái của React chưa lan truyền.
 
-**Graceful degradation across environments.** The rendering system adapts to terminal size, alt-screen support, and synchronized-update protocol availability. The input system adapts to Kitty keyboard protocol, xterm modifyOtherKeys, legacy VT sequences, and multiplexer passthrough requirements. Neither system requires a specific terminal to function; both get better on more capable terminals.
+**Dành riêng sớm, cảnh báo rõ ràng.** Xác định các phím không thể ràng buộc lại (phím tắt hệ thống, ký tự điều khiển terminal) tại thời điểm định nghĩa, không phải tại thời điểm giải quyết. Khi người dùng cố gắng ràng buộc `ctrl+c`, hiển thị lỗi trong khi tải cấu hình thay vì chấp nhận lặng lẽ một binding sẽ không bao giờ kích hoạt. Đây là sự khác biệt giữa một hệ thống keybinding hoạt động và một hệ thống tạo ra các báo cáo lỗi bí ẩn.
 
-These principles are not specific to terminal applications. They apply to any system that must process high-frequency input and produce low-latency output across a diverse set of runtime environments. The terminal just happens to be an environment where the constraints are sharp enough that violating these principles produces immediately visible degradation -- a dropped frame, a swallowed keystroke, a flicker. That sharpness makes it an excellent teacher.
+**Thiết kế cho sự đa dạng terminal.** Hệ thống keybinding của Claude Code định nghĩa các lựa chọn thay thế đặc thù nền tảng ở cấp độ binding, không phải cấp độ handler. Dán hình ảnh là `ctrl+v` hoặc `alt+v` tùy thuộc vào OS. Chuyển đổi chế độ là `shift+tab` hoặc `meta+m` tùy thuộc vào hỗ trợ VT mode. Handler cho mỗi hành động giống nhau bất kể phím nào kích hoạt nó. Điều này có nghĩa là kiểm tra bao gồm một đường dẫn code cho mỗi hành động, không phải một đường dẫn cho mỗi tổ hợp nền tảng-phím. Và khi một quirk terminal mới xuất hiện (Windows Terminal thiếu VT mode trước Node 24.2.0, chẳng hạn), sửa chữa là một điều kiện duy nhất trong định nghĩa binding, không phải một tập hợp rải rác các kiểm tra `if (platform === 'windows')` trong code handler.
 
-The next chapter moves from the UI layer to the protocol layer: how Claude Code implements MCP -- the universal tool protocol that lets any external service become a first-class tool. The terminal UI handles the last mile of the user experience -- converting data structures into pixels on a screen and keystrokes into application actions. MCP handles the first mile of extensibility -- discovering, connecting, and executing tools that live outside the agent's own codebase. Between them, the memory system (Chapter 11) and the skills/hooks system (Chapter 12) define the intelligence and control layers. The quality ceiling of the entire system depends on all four: no amount of model intelligence compensates for a laggy UI, and no amount of rendering performance compensates for a model that cannot reach the tools it needs.
+**Cung cấp lối thoát.** Cơ chế unbinding hành động null nhỏ nhưng quan trọng. Người dùng chạy Claude Code bên trong terminal multiplexer có thể thấy rằng `ctrl+t` (chuyển đổi todo) xung đột với phím tắt chuyển tab của multiplexer. Bằng cách thêm `{ "ctrl+t": null }` vào keybindings.json của họ, họ tắt hoàn toàn binding. Nhấn phím đi qua multiplexer. Không có null unbinding, lựa chọn duy nhất của người dùng sẽ là ràng buộc lại `ctrl+t` sang một số hành động khác họ không muốn, hoặc tái cấu hình multiplexer -- không cái nào là trải nghiệm tốt.
+
+Triển khai vim mode thêm một bài học nữa: **làm cho hệ thống kiểu thực thi máy trạng thái của bạn**. Union `CommandState` 12 biến thể làm cho không thể quên một trạng thái trong câu lệnh switch. Kiểu `TransitionResult` tách biệt thay đổi trạng thái khỏi side effect, làm cho máy có thể kiểm tra như một hàm thuần túy. Nếu ứng dụng của bạn có input modal, biểu diễn các chế độ như một discriminated union và để compiler kiểm tra tính toàn diện. Thời gian dành để định nghĩa các kiểu hoàn trả chính nó trong các lỗi runtime đã loại bỏ.
+
+Hãy xem xét lựa chọn thay thế: một triển khai vim sử dụng trạng thái có thể đột biến và điều kiện imperative. Handler `fromOperator` sẽ là một tổ của các kiểm tra `if (mode === 'operator' && pendingCount !== null && isDigit(key))`, với mỗi nhánh đột biến các biến dùng chung. Thêm một trạng thái mới (giả sử chế độ ghi macro) sẽ đòi hỏi kiểm tra từng nhánh để đảm bảo trạng thái mới được xử lý. Với discriminated union, compiler thực hiện kiểm tra -- PR thêm biến thể mới sẽ không build cho đến khi mỗi câu lệnh switch xử lý nó.
+
+Đây là bài học sâu sắc hơn của hệ thống input Claude Code: ở mỗi lớp -- tokenizer, parser, keybinding resolver, máy trạng thái vim -- kiến trúc chuyển đổi input không có cấu trúc thành các cấu trúc được đánh kiểu, được xử lý toàn diện càng sớm càng tốt. Byte thô trở thành `ParsedKey` tại ranh giới parser. `ParsedKey` trở thành tên hành động tại ranh giới keybinding. Tên hành động trở thành một typed handler tại ranh giới component. Mỗi chuyển đổi thu hẹp không gian trạng thái có thể, và mỗi thu hẹp được thực thi bởi hệ thống kiểu của TypeScript. Vào thời điểm một phím nhấn đến logic ứng dụng, sự mơ hồ đã biến mất. Không có "nếu phím là undefined thì sao?" Không có "nếu tổ hợp modifier là không thể thì sao?" Các kiểu đã cấm những trạng thái đó tồn tại.
+
+Hai chương cùng nhau kể một câu chuyện. Chương 13 cho thấy cách hệ thống rendering loại bỏ công việc không cần thiết -- blitting các vùng không thay đổi, interning các giá trị lặp lại, diffing ở cấp độ cell, theo dõi damage bound. Chương 14 cho thấy cách hệ thống input loại bỏ sự mơ hồ -- phân tích năm giao thức thành một kiểu, giải quyết phím với các binding theo ngữ cảnh, biểu diễn trạng thái modal như union toàn diện. Hệ thống rendering trả lời "làm thế nào để vẽ 24.000 cell 60 lần mỗi giây?" Hệ thống input trả lời "làm thế nào để biến một luồng byte thành hành động có nghĩa qua một hệ sinh thái phân mảnh?" Cả hai câu trả lời đều tuân theo cùng một nguyên tắc: đẩy độ phức tạp đến các ranh giới, nơi nó có thể được xử lý một lần và chính xác, để mọi thứ downstream hoạt động trên dữ liệu sạch, được đánh kiểu, được giới hạn tốt. Terminal là hỗn loạn. Ứng dụng là trật tự. Code ranh giới thực hiện công việc khó khăn chuyển đổi một thứ thành thứ kia.
+
+---
+
+## Tóm Tắt: Hai Hệ Thống, Một Triết Lý Thiết Kế
+
+Chương 13 và 14 bao gồm hai nửa của giao diện terminal: output và input. Mặc dù có những mối quan tâm khác nhau, cả hai hệ thống đều tuân theo các nguyên tắc kiến trúc giống nhau.
+
+**Interning và indirection.** Hệ thống rendering intern các ký tự, style, và hyperlink vào các pool, thay thế so sánh chuỗi bằng so sánh số nguyên qua toàn bộ đường dẫn hot path. Hệ thống input intern các escape sequence thành các đối tượng `ParsedKey` có cấu trúc tại ranh giới parser, thay thế khớp mẫu cấp byte bằng truy cập trường được đánh kiểu qua toàn bộ đường dẫn handler.
+
+**Loại bỏ công việc theo lớp.** Hệ thống rendering xếp chồng năm tối ưu hóa (dirty flag, blit, damage rectangle, diff cấp cell, tối ưu hóa patch) mỗi cái loại bỏ một loại tính toán không cần thiết. Hệ thống input xếp chồng ba (tokenizer, parser giao thức, keybinding resolver) mỗi cái loại bỏ một loại mơ hồ.
+
+**Hàm thuần túy và máy trạng thái được đánh kiểu.** Vim mode là một máy trạng thái thuần túy với các chuyển tiếp được đánh kiểu. Keybinding resolver là một hàm thuần túy từ (key, contexts, chord-state) đến kết quả giải quyết. Pipeline rendering là một hàm thuần túy từ (cây DOM, màn hình trước) đến (màn hình mới, patch). Side effect xảy ra ở các ranh giới -- ghi vào stdout, dispatch đến React -- không phải trong logic cốt lõi.
+
+**Suy giảm duyên dáng qua các môi trường.** Hệ thống rendering thích nghi với kích thước terminal, hỗ trợ alt-screen, và tính khả dụng của giao thức synchronized-update. Hệ thống input thích nghi với giao thức Kitty keyboard, xterm modifyOtherKeys, chuỗi VT cũ, và các yêu cầu multiplexer passthrough. Không hệ thống nào yêu cầu một terminal cụ thể để hoạt động; cả hai đều tốt hơn trên các terminal có khả năng hơn.
+
+Các nguyên tắc này không đặc thù cho ứng dụng terminal. Chúng áp dụng cho bất kỳ hệ thống nào phải xử lý input tần số cao và tạo ra output độ trễ thấp qua một tập hợp môi trường runtime đa dạng. Terminal chỉ là một môi trường nơi các ràng buộc đủ sắc nét để vi phạm các nguyên tắc này tạo ra suy giảm có thể thấy ngay lập tức -- một frame bị bỏ, một phím nhấn bị nuốt, một nhấp nháy. Sự sắc nét đó làm cho nó trở thành một giáo viên xuất sắc.
+
+Chương tiếp theo chuyển từ lớp UI sang lớp giao thức: cách Claude Code triển khai MCP -- giao thức công cụ phổ quát cho phép bất kỳ dịch vụ bên ngoài nào trở thành một công cụ first-class. Giao diện terminal UI xử lý cột mốc cuối của trải nghiệm người dùng -- chuyển đổi cấu trúc dữ liệu thành pixel trên màn hình và phím nhấn thành hành động ứng dụng. MCP xử lý cột mốc đầu của khả năng mở rộng -- khám phá, kết nối, và thực thi các công cụ sống bên ngoài codebase của agent. Giữa chúng, hệ thống bộ nhớ (Chương 11) và hệ thống skill/hook (Chương 12) định nghĩa các lớp thông minh và điều khiển. Trần chất lượng của toàn bộ hệ thống phụ thuộc vào cả bốn: không có lượng thông minh mô hình nào bù đắp được cho một UI chậm, và không có lượng hiệu suất rendering nào bù đắp được cho một mô hình không thể tiếp cận các công cụ nó cần.

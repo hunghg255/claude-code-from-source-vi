@@ -1,231 +1,234 @@
-# Prompt: Turn Any Codebase Into a Technical Book
+# Prompt: Biến Bất kỳ Codebase Nào Thành Một Cuốn Sách Kỹ thuật
 
-A reusable system for analyzing a codebase and producing a publication-quality technical book using parallel AI agents. Designed to produce output comparable to an O'Reilly technical book.
+Một hệ thống có thể tái sử dụng để phân tích codebase và tạo ra một cuốn sách kỹ thuật chất lượng xuất bản sử dụng các AI agent song song. Được thiết kế để tạo ra đầu ra tương đương với một cuốn sách kỹ thuật O'Reilly.
 
 ---
 
-## The Prompt
+## Prompt
 
 ```
-I want you to analyze the source code at [path] and produce a comprehensive
-technical book about its architecture, patterns, and internals.
+Tôi muốn bạn phân tích mã nguồn tại [đường dẫn] và tạo ra một cuốn sách kỹ thuật
+toàn diện về kiến trúc, pattern, và nội bộ của nó.
 
-The book should read like a professional technical publication — the kind of
-book a senior engineer would buy to deeply understand a system. Not documentation.
-Not a tutorial. A book that teaches how the system works, why each decision was
-made, and what patterns the reader can steal for their own projects.
+Cuốn sách nên đọc như một ấn phẩm kỹ thuật chuyên nghiệp — loại sách mà một kỹ
+sư cấp cao sẽ mua để hiểu sâu về hệ thống. Không phải tài liệu. Không phải
+hướng dẫn. Một cuốn sách dạy cách hệ thống hoạt động, tại sao mỗi quyết định được
+đưa ra, và những pattern nào người đọc có thể áp dụng cho dự án của họ.
 
 ---
 
-## Phase 1: Exploration
+## Giai đoạn 1: Khám phá
 
-Launch parallel agents (one per major subsystem) to read every file in the
-codebase exhaustively. Each agent should document:
+Khởi chạy các agent song song (một agent cho mỗi subsystem chính) để đọc mọi file
+trong codebase một cách toàn diện. Mỗi agent cần ghi lại:
 
-- Architecture and module boundaries
-- Key abstractions (types, interfaces, core classes)
-- Data flow (how information moves through the system)
-- Design patterns (what patterns are used and why)
-- Integration points (how this module connects to others)
-- Surprising decisions (anything non-obvious or clever)
+- Kiến trúc và ranh giới module
+- Các abstraction chính (kiểu, interface, lớp cốt lõi)
+- Luồng dữ liệu (thông tin di chuyển qua hệ thống như thế nào)
+- Các design pattern (pattern nào được sử dụng và tại sao)
+- Các điểm tích hợp (module này kết nối với các module khác như thế nào)
+- Các quyết định bất ngờ (bất cứ điều gì không hiển nhiên hoặc khéo léo)
 
-Produce a raw analysis document per subsystem. These are research notes, not
-the final book.
+Tạo ra một tài liệu phân tích thô cho mỗi subsystem. Đây là các ghi chú nghiên
+cứu, không phải cuốn sách cuối cùng.
 
-## Phase 2: Audience and Positioning
+## Giai đoạn 2: Đối tượng và Định vị
 
-Before structuring the book, define:
+Trước khi cấu trúc cuốn sách, hãy xác định:
 
-**Primary audience**: Who is this book for? What do they already know? What
-do they want to learn? The book should serve two readers simultaneously:
-- Technical leaders who want the architecture and design rationale (can skip
-  code blocks and deep-dive sections)
-- Senior engineers who want implementation-level understanding (read everything,
-  including deep dives)
+**Đối tượng chính**: Cuốn sách này dành cho ai? Họ đã biết gì? Họ muốn học gì?
+Cuốn sách nên phục vụ hai loại độc giả đồng thời:
+- Technical leader muốn kiến trúc và lý do thiết kế (có thể bỏ qua các khối code
+  và phần deep-dive)
+- Kỹ sư cấp cao muốn hiểu ở cấp độ triển khai (đọc mọi thứ, bao gồm cả deep dive)
 
-**Core thesis**: What is the ONE big insight about this system? Every chapter
-should connect back to this thesis. For a codebase, this is usually: "Here is
-the architectural bet this system makes, and here is how every subsystem serves
-that bet."
+**Luận điểm cốt lõi**: Một CÁI NHÌN SÂU SẮC lớn về hệ thống này là gì? Mọi chương
+nên kết nối trở lại với luận điểm này. Đối với một codebase, đây thường là: "Đây
+là cược kiến trúc mà hệ thống này đặt cược, và đây là cách mỗi subsystem phục vụ
+cược đó."
 
-**What makes it worth a book**: Why can't someone just read the source? The
-book's value is: narrative (the source has no narrative), cross-cutting patterns
-(scattered across files in the source), design rationale (not in the code at
-all), and transferable lessons (require synthesis the source can't provide).
+**Điều gì khiến nó xứng đáng có một cuốn sách**: Tại sao ai đó không thể chỉ đọc
+mã nguồn? Giá trị của cuốn sách là: tường thuật (mã nguồn không có tường thuật),
+các pattern xuyên suốt (rải rác qua các file trong mã nguồn), lý do thiết kế
+(không có trong code), và bài học có thể chuyển dùng (yêu cầu tổng hợp mà mã nguồn
+không thể cung cấp).
 
-## Phase 3: Structure
+## Giai đoạn 3: Cấu trúc
 
-Organize the book as if the reader were building the system from scratch. Each
-chapter should solve one clear problem that the next chapter depends on. The
-reader should never encounter a concept that requires a later chapter to understand.
+Tổ chức cuốn sách như thể người đọc đang xây dựng hệ thống từ đầu. Mỗi chương nên
+giải quyết một vấn đề rõ ràng mà chương tiếp theo phụ thuộc vào. Người đọc không
+bao giờ nên gặp một khái niệm đòi hỏi một chương sau để hiểu.
 
-**Parts**: Group chapters into 5-7 thematic parts. Each part has a one-line
-epigraph that frames the section. Parts create natural reading breaks and make
-the table of contents scannable.
+**Các phần**: Nhóm các chương thành 5-7 phần theo chủ đề. Mỗi phần có một câu
+epigraph một dòng tạo khung cho phần đó. Các phần tạo ra các điểm dừng đọc tự
+nhiên và làm cho mục lục có thể quét.
 
-**Chapter ordering principles**:
-- Foundations first (startup, state, communication with external services)
-- Core loop next (the main execution cycle — this is usually the most important chapter)
-- Capabilities built on the core (tools, plugins, extensions)
-- Advanced patterns (multi-agent, orchestration, coordination)
-- Supporting infrastructure (UI, networking, persistence)
-- Performance and optimization last (you can't optimize what you don't understand)
-- Epilogue: synthesis, transferable lessons, forward look
+**Nguyên tắc sắp xếp chương**:
+- Nền tảng trước (khởi động, state, giao tiếp với dịch vụ bên ngoài)
+- Vòng lặp cốt lõi tiếp theo (chu kỳ thực thi chính — đây thường là chương quan
+  trọng nhất)
+- Các khả năng được xây dựng trên cốt lõi (tool, plugin, extension)
+- Các pattern nâng cao (đa agent, orchestration, điều phối)
+- Cơ sở hạ tầng hỗ trợ (UI, mạng, persistence)
+- Hiệu năng và tối ưu hóa cuối cùng (bạn không thể tối ưu hóa những gì bạn không
+  hiểu)
+- Lời kết: tổng hợp, bài học có thể chuyển dùng, triển vọng tương lai
 
-**Chapter sizing**: Aim for 300-800 lines per chapter. If a chapter exceeds 800
-lines, it's trying to cover too much — split it. If it's under 200 lines, it
-might not justify being a standalone chapter — merge it.
+**Kích thước chương**: Mục tiêu 300-800 dòng mỗi chương. Nếu một chương vượt quá
+800 dòng, nó đang cố gắng bao gồm quá nhiều — hãy chia nhỏ. Nếu dưới 200 dòng,
+có thể không đủ để là một chương độc lập — hãy gộp lại.
 
-Present the full outline with part names, chapter titles, and 2-3 bullet points
-per chapter describing what it covers. Get approval before writing.
+Trình bày toàn bộ đề cương với tên phần, tiêu đề chương, và 2-3 bullet point mỗi
+chương mô tả những gì nó bao gồm. Nhận phê duyệt trước khi viết.
 
-## Phase 4: Writing
+## Giai đoạn 4: Viết
 
-Write each chapter FROM SCRATCH using the Phase 1 analysis as research notes.
-Do not restructure the analysis — rewrite it as narrative prose.
+Viết mỗi chương TỪ ĐẦU sử dụng phân tích Giai đoạn 1 như ghi chú nghiên cứu.
+Đừng tái cấu trúc phân tích — viết lại như văn xuôi tường thuật.
 
-### Chapter Template
+### Mẫu Chương
 
-Every chapter follows this structure:
+Mỗi chương tuân theo cấu trúc này:
 
-1. **Opening** (2-3 paragraphs)
-   - What problem does this layer/subsystem solve?
-   - Why does it exist? What would break without it?
-   - How does it connect to what the reader already knows? (explicit backward
-     reference to previous chapter)
-   - What will the reader understand by the end?
+1. **Mở đầu** (2-3 đoạn)
+   - Tầng/subsystem này giải quyết vấn đề gì?
+   - Tại sao nó tồn tại? Điều gì sẽ phá vỡ nếu không có nó?
+   - Nó kết nối với những gì người đọc đã biết như thế nào? (tham chiếu ngược rõ
+     ràng đến chương trước)
+   - Người đọc sẽ hiểu gì vào cuối chương?
 
-2. **Body** (the core content)
-   - Mix of prose, diagrams, code snippets, and tables
-   - Prose for narrative and rationale ("why")
-   - Diagrams for architecture, data flow, and state machines
-   - Code for key patterns (pseudocode only — see rules below)
-   - Tables for reference material (field listings, configuration options)
+2. **Nội dung** (nội dung cốt lõi)
+   - Kết hợp giữa văn xuôi, diagram, đoạn code, và bảng
+   - Văn xuôi cho tường thuật và lý do ("tại sao")
+   - Diagram cho kiến trúc, luồng dữ liệu, và state machine
+   - Code cho các pattern chính (chỉ pseudocode — xem quy tắc bên dưới)
+   - Bảng cho tài liệu tham khảo (danh sách trường, tùy chọn cấu hình)
 
-3. **Deep Dive sections** (optional, inline)
-   - Callout sections for implementation detail that leaders can skip
-   - Contains the "how does this actually work at the byte level" content
-   - Should be readable independently without losing the chapter's narrative
+3. **Phần Deep Dive** (tùy chọn, inline)
+   - Các phần callout cho chi tiết triển khai mà technical leader có thể bỏ qua
+   - Chứa nội dung "làm thế nào điều này thực sự hoạt động ở cấp độ byte"
+   - Nên có thể đọc độc lập mà không làm mất tường thuật của chương
 
-4. **Apply This** (closing section)
-   - Exactly 5 transferable patterns extracted from the chapter
-   - Each pattern: name → what problem it solves → how to adapt it → pitfall
-     to watch for
-   - Concrete enough to act on, abstract enough to transfer to other systems
-   - Vary the format slightly between chapters to avoid monotony
+4. **Áp dụng Điều này** (phần kết)
+   - Chính xác 5 pattern có thể chuyển dùng được rút ra từ chương
+   - Mỗi pattern: tên → vấn đề nó giải quyết → cách thích nghi → cạm bẫy cần
+     chú ý
+   - Đủ cụ thể để hành động, đủ trừu tượng để chuyển sang hệ thống khác
+   - Biến đổi định dạng một chút giữa các chương để tránh sự đơn điệu
 
-### Voice and Tone
+### Giọng văn và Phong cách
 
-- **Expert peer**: Like a senior engineer doing a deep technical review for a
-  colleague. Not academic, not tutorial, not marketing.
-- **Direct and opinionated**: "This is clever because..." / "This is the wrong
-  abstraction for..." / "The reason this exists is..."
-- **No filler**: Every sentence teaches something or sets up the next thing
-  that teaches something. If a sentence doesn't earn its place, cut it.
-- **Show the trade-offs**: Don't just describe what was built. Explain what was
-  NOT built and why. The road not taken is often more instructive.
+- **Đồng nghiệp chuyên gia**: Như một kỹ sư cấp cao đang thực hiện review kỹ thuật
+  sâu cho đồng nghiệp. Không hàn lâm, không hướng dẫn, không tiếp thị.
+- **Trực tiếp và có chính kiến**: "Điều này thông minh vì..." / "Đây là abstraction
+  sai cho..." / "Lý do điều này tồn tại là..."
+- **Không có câu thừa**: Mỗi câu dạy điều gì đó hoặc đặt tiền đề cho điều tiếp
+  theo dạy điều gì đó. Nếu một câu không xứng đáng có mặt, hãy cắt nó.
+- **Cho thấy sự đánh đổi**: Đừng chỉ mô tả những gì được xây dựng. Giải thích
+  những gì KHÔNG được xây dựng và tại sao. Con đường không đi thường mang tính
+  dạy học hơn.
 
-### Code Blocks
+### Khối Code
 
-- **Pseudocode only**: Never reproduce exact source code. Show the PATTERN,
-  not the implementation.
-- **3-5 blocks per chapter maximum**: Each block should be 5-15 lines.
-- **Different variable names**: Use generic names that illustrate the concept,
-  not the exact identifiers from the source.
-- **Label as illustrative**: Add comments like `// Pseudocode — illustrates
-  the pattern` or `// Simplified for clarity`.
-- **Precede with context**: One sentence before the block explaining WHAT it
-  shows. One paragraph after explaining WHY this pattern matters.
+- **Chỉ pseudocode**: Không bao giờ sao chép mã nguồn chính xác. Chỉ PATTERN,
+  không phải triển khai.
+- **Tối đa 3-5 khối mỗi chương**: Mỗi khối nên có 5-15 dòng.
+- **Tên biến khác nhau**: Dùng tên chung minh họa khái niệm, không phải định danh
+  chính xác từ mã nguồn.
+- **Ghi nhãn là minh họa**: Thêm chú thích như `// Pseudocode — minh họa pattern`
+  hoặc `// Đơn giản hóa để rõ ràng`.
+- **Đi trước với ngữ cảnh**: Một câu trước khối giải thích NÓ HIỂN THỊ GÌ. Một
+  đoạn sau giải thích TẠI SAO pattern này quan trọng.
 
-### Diagrams
+### Diagram
 
-- **Mermaid format**: Use ```mermaid fenced code blocks. These render natively
-  on GitHub and in most web frameworks.
-- **Every architectural concept gets a diagram**: Data flow, state machines,
-  decision trees, timelines, component relationships.
-- **Diagram types to use**:
-  - `graph TD` / `graph LR` for architecture and data flow
-  - `sequenceDiagram` for request/response flows and lifecycles
-  - `stateDiagram-v2` for state machines
-  - `flowchart TD` for decision trees and pipelines
-  - `gantt` for timelines and parallel execution
-- **2-4 diagrams per chapter**: More for complex chapters (core loop, tools),
-  fewer for focused ones.
+- **Định dạng Mermaid**: Dùng các khối code mermaid có rào. Chúng render tự nhiên
+  trên GitHub và trong hầu hết các framework web.
+- **Mọi khái niệm kiến trúc đều có diagram**: Luồng dữ liệu, state machine, cây
+  quyết định, timeline, mối quan hệ component.
+- **Các loại diagram cần dùng**:
+  - `graph TD` / `graph LR` cho kiến trúc và luồng dữ liệu
+  - `sequenceDiagram` cho luồng request/response và lifecycle
+  - `stateDiagram-v2` cho state machine
+  - `flowchart TD` cho cây quyết định và pipeline
+  - `gantt` cho timeline và thực thi song song
+- **2-4 diagram mỗi chương**: Nhiều hơn cho các chương phức tạp (vòng lặp cốt lõi,
+  tool), ít hơn cho các chương tập trung.
 
-### Cross-References
+### Tham chiếu Chéo
 
-- Every chapter starts with an explicit backward reference to the previous chapter
-- Forward references when a concept will be expanded later: "Chapter N covers
-  this in depth"
-- Each concept has ONE canonical home — other chapters reference, not re-explain
+- Mọi chương bắt đầu với tham chiếu ngược rõ ràng đến chương trước
+- Tham chiếu chuyển tiếp khi một khái niệm sẽ được mở rộng sau: "Chương N đề cập
+  điều này chuyên sâu"
+- Mỗi khái niệm có MỘT nơi chuẩn — các chương khác tham chiếu, không giải thích lại
 
-### Consistency Checks
+### Kiểm tra Nhất quán
 
-- No repeated rhetorical phrases across chapters
-- Standardized "Apply This" format (5 patterns per chapter)
-- No exact file counts or version numbers (they go stale)
-- Consistent terminology throughout
+- Không lặp lại các cụm từ tu từ qua các chương
+- Định dạng "Áp dụng Điều này" chuẩn hóa (5 pattern mỗi chương)
+- Không có số lượng file chính xác hoặc số phiên bản (chúng trở nên lỗi thời)
+- Thuật ngữ nhất quán trong suốt
 
-## Phase 5: Editorial Review
+## Giai đoạn 5: Đánh giá Biên tập
 
-Launch 2-3 review agents, each covering a section of the book. Each reviewer
-evaluates:
+Khởi chạy 2-3 agent đánh giá, mỗi agent bao gồm một phần của cuốn sách. Mỗi
+người đánh giá đánh giá:
 
-1. **Opening quality**: Does it hook? Does it connect to the previous chapter?
-2. **Flow**: Sections that drag, repeat, or list facts without building toward
-   an insight?
-3. **Content cuts**: What's reference-manual content that doesn't serve the
-   narrative? Which code blocks are too long?
-4. **Missing content**: Gaps where the reader would be confused? Missing
-   transitions?
-5. **Diagrams needed**: Specific places where a diagram would replace a wall
-   of text. Describe each diagram in detail.
-6. **Cross-chapter consistency**: Voice, formatting, terminology, contradictions.
-7. **Specific fixes**: 5-10 sentences/paragraphs to rewrite, with reasons.
+1. **Chất lượng mở đầu**: Nó có móc không? Nó có kết nối đến chương trước không?
+2. **Luồng**: Các phần kéo dài, lặp lại, hay liệt kê sự thật mà không xây dựng
+   hướng đến một cái nhìn sâu sắc?
+3. **Cắt nội dung**: Nội dung nào là nội dung sổ tay tham khảo không phục vụ tường
+   thuật? Khối code nào quá dài?
+4. **Nội dung thiếu**: Khoảng trống nơi người đọc sẽ bị nhầm lẫn? Thiếu chuyển
+   tiếp?
+5. **Diagram cần thiết**: Các vị trí cụ thể nơi diagram sẽ thay thế bức tường văn
+   bản. Mô tả chi tiết từng diagram.
+6. **Nhất quán xuyên chương**: Giọng văn, định dạng, thuật ngữ, mâu thuẫn.
+7. **Sửa chữa cụ thể**: 5-10 câu/đoạn cần viết lại, kèm lý do.
 
-Compile all review feedback into a single prioritized action plan.
+Tổng hợp tất cả phản hồi đánh giá thành một kế hoạch hành động ưu tiên duy nhất.
 
-## Phase 6: Revision
+## Giai đoạn 6: Sửa đổi
 
-Apply all review feedback in one pass:
+Áp dụng tất cả phản hồi đánh giá trong một lần:
 
-- **Structural changes**: Split/merge chapters, fix broken references, add
-  missing closing chapter if needed
-- **Deduplication**: Each concept explained once, cross-referenced elsewhere
-- **Content cuts**: Remove enumeration (keep patterns), trim bloated sections,
-  compress reference-material content into tables
-- **Content additions**: Worked examples, real-world hook examples, diagrams
-  at identified locations
-- **Consistency**: Standardize Apply This sections, fix repeated phrases,
-  verify cross-references
+- **Thay đổi cấu trúc**: Chia/gộp chương, sửa tham chiếu bị hỏng, thêm chương kết
+  thúc nếu cần
+- **Loại bỏ trùng lặp**: Mỗi khái niệm được giải thích một lần, được tham chiếu
+  ở nơi khác
+- **Cắt nội dung**: Loại bỏ liệt kê (giữ pattern), cắt bớt các phần phình to, nén
+  nội dung tài liệu tham khảo thành bảng
+- **Bổ sung nội dung**: Ví dụ cụ thể, ví dụ hook thực tế, diagram tại các vị trí
+  đã xác định
+- **Nhất quán**: Chuẩn hóa các phần Áp dụng Điều này, sửa các cụm từ lặp lại, xác
+  minh tham chiếu chéo
 
-## Phase 7: Source Code Audit
+## Giai đoạn 7: Kiểm toán Mã nguồn
 
-Before publication, audit every code block against the original source:
+Trước khi xuất bản, kiểm toán mọi khối code so với mã nguồn gốc:
 
-- **REPLACE** any block that is a verbatim or near-verbatim copy with
-  pseudocode using different variable names
-- **ANNOTATE** type signatures with "// Illustrative" comments
-- **VERIFY** no proprietary prompt text, internal constants, or exact
-  function implementations remain
+- **THAY THẾ** bất kỳ khối nào là bản sao trực tiếp hoặc gần trực tiếp bằng
+  pseudocode sử dụng tên biến khác nhau
+- **CHÚ THÍCH** các chữ ký kiểu với chú thích "// Minh họa"
+- **XÁC MINH** không còn lại văn bản prompt độc quyền, hằng số nội bộ, hay triển
+  khai hàm chính xác nào
 
-The book teaches patterns and architecture. It should not enable reconstruction
-of the exact source code.
+Cuốn sách dạy pattern và kiến trúc. Nó không nên cho phép tái tạo mã nguồn chính xác.
 ```
 
 ---
 
-## How It Was Used
+## Cách Nó Được Sử dụng
 
-This prompt produced **"Claude Code from Source"** — 18 chapters analyzing the architecture of Anthropic's AI coding agent, reverse-engineered from source maps leaked via npm.
+Prompt này đã tạo ra **"Claude Code from Source"** — 18 chương phân tích kiến trúc của AI coding agent của Anthropic, được reverse-engineer từ các source map bị rò rỉ qua npm.
 
-**By the numbers:**
-- 36 AI agents across 7 phases
-- ~6 hours total production time
-- Phase 1: 6 exploration agents read 1,884 source files
-- Phase 2-3: Structured into 7 parts, 18 chapters
-- Phase 4: 15 writing agents produced 10,320 lines
-- Phase 5: 3 review agents produced 900 lines of feedback
-- Phase 6: 3 revision agents cut 38% (-3,934 lines), added 25+ Mermaid diagrams
-- Phase 7: 1 audit agent identified 35 exact copies, 1 sanitization agent replaced all with pseudocode
-- Final output: 6,271 lines / ~400 pages equivalent
+**Theo số liệu:**
+- 36 AI agent qua 7 giai đoạn
+- ~6 giờ tổng thời gian sản xuất
+- Giai đoạn 1: 6 agent khám phá đọc 1.884 file nguồn
+- Giai đoạn 2-3: Cấu trúc thành 7 phần, 18 chương
+- Giai đoạn 4: 15 agent viết tạo ra 10.320 dòng
+- Giai đoạn 5: 3 agent đánh giá tạo ra 900 dòng phản hồi
+- Giai đoạn 6: 3 agent sửa đổi cắt 38% (-3.934 dòng), thêm 25+ diagram Mermaid
+- Giai đoạn 7: 1 agent kiểm toán xác định 35 bản sao chính xác, 1 agent khử trùng thay thế tất cả bằng pseudocode
+- Đầu ra cuối cùng: 6.271 dòng / ~400 trang tương đương

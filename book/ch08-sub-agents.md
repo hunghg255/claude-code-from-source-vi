@@ -1,57 +1,57 @@
-# Chapter 8: Spawning Sub-Agents
+# Chương 8: Khởi Tạo Tác Nhân Con (Sub-Agent)
 
-## The Multiplication of Intelligence
+## Sự Nhân Bội Của Trí Tuệ
 
-A single agent is powerful. It can read files, edit code, run tests, search the web, and reason about the results. But there is a hard ceiling on what one agent can do in a single conversation: the context window fills up, the task branches in directions that demand different capabilities, and the serial nature of tool execution becomes a bottleneck. The solution is not a bigger model. It is more agents.
+Một agent đơn lẻ đã rất mạnh mẽ. Nó có thể đọc file, chỉnh sửa code, chạy test, tìm kiếm web, và lý luận về kết quả. Nhưng có một giới hạn cứng cho những gì một agent có thể làm trong một cuộc hội thoại: cửa sổ ngữ cảnh (context window) dần đầy, tác vụ phân nhánh theo những hướng đòi hỏi các năng lực khác nhau, và bản chất tuần tự của việc thực thi tool trở thành nút thắt cổ chai. Giải pháp không phải là một model lớn hơn. Mà là nhiều agent hơn.
 
-Claude Code's sub-agent system lets the model request help. When the parent agent encounters a task that would benefit from delegation -- a codebase search that should not pollute the main conversation, a verification pass that demands adversarial thinking, a set of independent edits that could run in parallel -- it calls the `Agent` tool. That call spawns a child: a fully independent agent with its own conversation loop, its own tool set, its own permission boundary, and its own abort controller. The child does its work and returns a result. The parent never sees the child's internal reasoning, only the final output.
+Hệ thống tác nhân con (sub-agent) của Claude Code cho phép model yêu cầu trợ giúp. Khi parent agent gặp một tác vụ có thể hưởng lợi từ việc ủy thác — một cuộc tìm kiếm codebase không nên làm ô nhiễm cuộc hội thoại chính, một lượt xác minh đòi hỏi tư duy đối nghịch (adversarial), một tập hợp các chỉnh sửa độc lập có thể chạy song song — nó gọi tool `Agent`. Lời gọi đó sinh ra một child: một agent hoàn toàn độc lập với vòng lặp hội thoại riêng, bộ tool riêng, ranh giới quyền riêng, và abort controller riêng. Child thực hiện công việc của mình và trả về kết quả. Parent không bao giờ thấy quá trình suy luận nội bộ của child, chỉ thấy đầu ra cuối cùng.
 
-This is not a convenience feature. It is the architectural foundation for everything from parallel file exploration to coordinator-worker hierarchies to multi-agent swarm teams. And it all flows through two files: `AgentTool.tsx`, which defines the model-facing interface, and `runAgent.ts`, which implements the lifecycle.
+Đây không phải là tính năng tiện ích. Đây là nền tảng kiến trúc cho mọi thứ, từ tìm kiếm file song song đến các cấu trúc phân cấp điều phối viên (coordinator) - công nhân (worker) đến các nhóm swarm đa agent. Và tất cả đều đi qua hai file: `AgentTool.tsx`, định nghĩa giao diện hướng về model, và `runAgent.ts`, triển khai vòng đời (lifecycle).
 
-The design challenge is significant. A sub-agent needs enough context to do its job but not so much that it wastes tokens on irrelevant information. It needs permission boundaries that are strict enough for safety but flexible enough for utility. It needs lifecycle management that cleans up every resource it touches without requiring the caller to remember what to clean up. And all of this must work for a spectrum of agent types -- from a cheap, fast, read-only Haiku searcher to an expensive, thorough, Opus-powered verification agent running adversarial tests in the background.
+Thách thức thiết kế là đáng kể. Một sub-agent cần đủ ngữ cảnh để thực hiện công việc nhưng không nhiều đến mức lãng phí token vào thông tin không liên quan. Nó cần ranh giới quyền đủ nghiêm ngặt để đảm bảo an toàn nhưng đủ linh hoạt để có ích. Nó cần quản lý lifecycle để dọn sạch mọi tài nguyên nó đã chạm vào mà không yêu cầu người gọi phải nhớ phải dọn dẹp gì. Và tất cả điều này phải hoạt động cho một phổ các loại agent — từ một agent Haiku chỉ đọc, rẻ và nhanh đến một agent Opus được cung cấp năng lực đầy đủ, chạy test đối nghịch trong nền.
 
-This chapter traces the path from the model's "I need help" to a fully operational child agent. We will examine the tool definition that the model sees, the fifteen-step lifecycle that creates the execution environment, the six built-in agent types and what each optimizes for, the frontmatter system that lets users define custom agents, and the design principles that emerge from all of it.
+Chương này truy vết con đường từ lúc model nói "Tôi cần trợ giúp" đến một child agent hoàn toàn hoạt động. Chúng ta sẽ xem xét định nghĩa tool mà model nhìn thấy, vòng đời mười lăm bước tạo ra môi trường thực thi, sáu loại agent tích hợp sẵn và mỗi loại tối ưu hóa điều gì, hệ thống frontmatter cho phép người dùng định nghĩa agent tùy chỉnh, và các nguyên tắc thiết kế xuất hiện từ tất cả những điều đó.
 
-A note on terminology: throughout this chapter, "parent" refers to the agent that calls the `Agent` tool, and "child" refers to the agent that is spawned. The parent is usually (but not always) the top-level REPL agent. In coordinator mode, the coordinator spawns workers, which are children. In nested scenarios, a child can itself spawn grandchildren -- the same lifecycle applies recursively.
+Ghi chú về thuật ngữ: trong suốt chương này, "parent" đề cập đến agent gọi tool `Agent`, và "child" đề cập đến agent được sinh ra. Parent thường (nhưng không luôn luôn) là top-level REPL agent. Trong chế độ điều phối viên (coordinator mode), coordinator sinh ra các worker, là các child. Trong các kịch bản lồng nhau, một child tự nó có thể sinh ra grandchildren — cùng một lifecycle áp dụng đệ quy.
 
-The orchestration layer spans approximately 40 files across `tools/AgentTool/`, `tasks/`, `coordinator/`, `tools/SendMessageTool/`, and `utils/swarm/`. This chapter focuses on the spawning mechanics -- the AgentTool definition and the runAgent lifecycle. The next chapter covers the runtime: progress tracking, result retrieval, and multi-agent coordination patterns.
+Tầng điều phối trải rộng khoảng 40 file trong `tools/AgentTool/`, `tasks/`, `coordinator/`, `tools/SendMessageTool/`, và `utils/swarm/`. Chương này tập trung vào cơ chế spawn — định nghĩa AgentTool và vòng đời runAgent. Chương tiếp theo đề cập đến runtime: theo dõi tiến trình, thu hồi kết quả, và các mẫu điều phối đa agent.
 
 ---
 
-## The AgentTool Definition
+## Định Nghĩa AgentTool
 
-The `AgentTool` is registered under the name `"Agent"` with a legacy alias `"Task"` for backward compatibility with older transcripts, permission rules, and hook configurations. It is built with the standard `buildTool()` factory, but its schema is more dynamic than any other tool in the system.
+`AgentTool` được đăng ký dưới tên `"Agent"` với bí danh kế thừa `"Task"` để tương thích ngược với các transcript, quy tắc quyền, và cấu hình hook cũ. Nó được xây dựng bằng factory `buildTool()` chuẩn, nhưng schema của nó động hơn bất kỳ tool nào khác trong hệ thống.
 
-### The Input Schema
+### Schema Đầu Vào
 
-The input schema is constructed lazily via `lazySchema()` -- a pattern we saw in Chapter 6 that defers zod compilation until first use. There are two layers: a base schema and a full schema that adds multi-agent and isolation parameters.
+Schema đầu vào được xây dựng lazily thông qua `lazySchema()` — một mẫu chúng ta đã thấy trong Chương 6 để trì hoãn việc biên dịch zod cho đến lần sử dụng đầu tiên. Có hai tầng: một schema cơ sở và một schema đầy đủ bổ thêm các tham số đa agent và cách ly (isolation).
 
-The base fields are always present:
+Các trường cơ sở luôn có mặt:
 
-| Field | Type | Required | Purpose |
-|-------|------|----------|---------|
-| `description` | `string` | Yes | Short 3-5 word summary of the task |
-| `prompt` | `string` | Yes | The full task description for the agent |
-| `subagent_type` | `string` | No | Which specialized agent to use |
-| `model` | `enum('sonnet','opus','haiku')` | No | Model override for this agent |
-| `run_in_background` | `boolean` | No | Launch asynchronously |
+| Trường | Kiểu | Bắt buộc | Mục đích |
+|--------|------|----------|---------|
+| `description` | `string` | Có | Tóm tắt ngắn 3-5 từ về tác vụ |
+| `prompt` | `string` | Có | Mô tả tác vụ đầy đủ cho agent |
+| `subagent_type` | `string` | Không | Loại agent chuyên biệt nào cần dùng |
+| `model` | `enum('sonnet','opus','haiku')` | Không | Ghi đè model cho agent này |
+| `run_in_background` | `boolean` | Không | Khởi chạy bất đồng bộ |
 
-The full schema adds multi-agent parameters (when swarm features are active) and isolation controls:
+Schema đầy đủ bổ thêm các tham số đa agent (khi tính năng swarm được kích hoạt) và các điều khiển cách ly:
 
-| Field | Type | Purpose |
-|-------|------|---------|
-| `name` | `string` | Makes the agent addressable via `SendMessage({to: name})` |
-| `team_name` | `string` | Team context for spawning |
-| `mode` | `PermissionMode` | Permission mode for spawned teammate |
-| `isolation` | `enum('worktree','remote')` | Filesystem isolation strategy |
-| `cwd` | `string` | Absolute path override for working directory |
+| Trường | Kiểu | Mục đích |
+|--------|------|---------|
+| `name` | `string` | Làm cho agent có thể được định địa chỉ qua `SendMessage({to: name})` |
+| `team_name` | `string` | Ngữ cảnh nhóm để spawn |
+| `mode` | `PermissionMode` | Chế độ quyền cho teammate được spawn |
+| `isolation` | `enum('worktree','remote')` | Chiến lược cách ly hệ thống file |
+| `cwd` | `string` | Đường dẫn tuyệt đối ghi đè thư mục làm việc |
 
-The multi-agent fields enable the swarm pattern covered in Chapter 9: named agents that can send messages to each other via `SendMessage({to: name})` while running concurrently. The isolation fields enable filesystem safety: worktree isolation creates a temporary git worktree so the agent operates on a copy of the repository, preventing conflicting edits when multiple agents work on the same codebase simultaneously.
+Các trường đa agent kích hoạt mẫu swarm được đề cập trong Chương 9: các agent có tên có thể gửi tin nhắn cho nhau qua `SendMessage({to: name})` trong khi chạy đồng thời. Các trường cách ly kích hoạt an toàn hệ thống file: cách ly worktree tạo một git worktree tạm thời để agent hoạt động trên bản sao của repository, ngăn chặn các chỉnh sửa xung đột khi nhiều agent làm việc trên cùng một codebase đồng thời.
 
-What makes this schema unusual is that it is **dynamically shaped by feature flags**:
+Điều làm schema này khác thường là nó được **định hình động bởi các feature flag**:
 
 ```typescript
-// Pseudocode — illustrates the feature-gated schema pattern
+// Pseudocode — minh họa mẫu schema được gated bởi tính năng
 inputSchema = lazySchema(() => {
   let schema = baseSchema()
   if (!featureEnabled('ASSISTANT_MODE')) schema = schema.omit({ cwd: true })
@@ -60,157 +60,157 @@ inputSchema = lazySchema(() => {
 })
 ```
 
-When the fork experiment is active, `run_in_background` disappears from the schema entirely because all spawns are forced async under that path. When background tasks are disabled (via `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`), the field is also stripped. When the KAIROS feature flag is off, `cwd` is omitted. The model never sees fields it cannot use.
+Khi thử nghiệm fork được kích hoạt, `run_in_background` biến mất hoàn toàn khỏi schema vì tất cả các spawn đều bị ép buộc async theo con đường đó. Khi background task bị vô hiệu hóa (qua `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`), trường cũng bị loại bỏ. Khi feature flag KAIROS tắt, `cwd` bị bỏ qua. Model không bao giờ thấy các trường nó không thể sử dụng.
 
-This is a subtle but important design choice. The schema is not just validation -- it is the model's instruction manual. Every field in the schema is described in the tool definition that the model reads. Removing fields the model should not use is more effective than adding "do not use this field" to the prompt. The model cannot misuse what it cannot see.
+Đây là một lựa chọn thiết kế tinh tế nhưng quan trọng. Schema không chỉ là xác thực — nó là hướng dẫn sử dụng của model. Mỗi trường trong schema được mô tả trong định nghĩa tool mà model đọc. Xóa các trường model không nên dùng hiệu quả hơn là thêm "không sử dụng trường này" vào prompt. Model không thể lạm dụng thứ nó không thể thấy.
 
-### The Output Schema
+### Schema Đầu Ra
 
-The output is a discriminated union with two public variants:
+Đầu ra là một union có phân biệt (discriminated union) với hai biến thể công khai:
 
-- `{ status: 'completed', prompt, ...AgentToolResult }` -- synchronous completion with the agent's final output
-- `{ status: 'async_launched', agentId, description, prompt, outputFile }` -- background launch acknowledgment
+- `{ status: 'completed', prompt, ...AgentToolResult }` — hoàn thành đồng bộ với đầu ra cuối cùng của agent
+- `{ status: 'async_launched', agentId, description, prompt, outputFile }` — xác nhận khởi chạy nền
 
-Two additional internal variants (`TeammateSpawnedOutput` and `RemoteLaunchedOutput`) exist but are excluded from the exported schema to enable dead code elimination in external builds. The bundler strips these variants and their associated code paths when the corresponding feature flags are disabled, keeping the distributed binary smaller.
+Hai biến thể nội bộ bổ sung (`TeammateSpawnedOutput` và `RemoteLaunchedOutput`) tồn tại nhưng bị loại trừ khỏi schema xuất để bật tính năng loại bỏ code chết (dead code elimination) trong các build bên ngoài. Bundler loại bỏ các biến thể này và các đường code liên quan khi các feature flag tương ứng bị vô hiệu hóa, giữ cho binary phân phối nhỏ hơn.
 
-The `async_launched` variant is notable for what it includes: the `outputFile` path where the agent's results will be written when it completes. This lets the parent (or any other consumer) poll or watch the file for results, providing a filesystem-based communication channel that survives process restarts.
+Biến thể `async_launched` đáng chú ý vì những gì nó bao gồm: đường dẫn `outputFile` nơi kết quả của agent sẽ được ghi khi hoàn thành. Điều này cho phép parent (hoặc bất kỳ consumer nào khác) poll hoặc watch file để lấy kết quả, cung cấp kênh giao tiếp dựa trên hệ thống file có thể tồn tại sau khi process khởi động lại.
 
-### The Dynamic Prompt
+### Prompt Động
 
-The `AgentTool` prompt is generated by `getPrompt()` and is context-sensitive. It adapts based on available agents (listed inline or as an attachment to avoid busting prompt cache), whether fork is active (adds "When to fork" guidance), whether the session is in coordinator mode (slim prompt since the coordinator system prompt already covers usage), and subscription tier. Non-pro users get a note about launching multiple agents concurrently.
+Prompt của `AgentTool` được tạo bởi `getPrompt()` và nhạy cảm với ngữ cảnh. Nó thích nghi dựa trên các agent có sẵn (được liệt kê inline hoặc dưới dạng đính kèm để tránh làm bùng nổ prompt cache), fork có được kích hoạt hay không (thêm hướng dẫn "Khi nào nên fork"), phiên có ở chế độ coordinator không (prompt ngắn hơn vì system prompt của coordinator đã bao gồm hướng dẫn sử dụng), và cấp đăng ký. Người dùng không phải Pro nhận được ghi chú về việc khởi chạy nhiều agent đồng thời.
 
-The attachment-based agent list is worth highlighting. The codebase comments reference "approximately 10.2% of fleet cache_creation tokens" being caused by dynamic tool descriptions. Moving the agent list from the tool description to an attachment message keeps the tool description static, so connecting an MCP server or loading a plugin does not bust the prompt cache for every subsequent API call.
+Danh sách agent dựa trên đính kèm đáng được nhấn mạnh. Các comment trong codebase đề cập đến "khoảng 10,2% token cache_creation của fleet" bị gây ra bởi các mô tả tool động. Chuyển danh sách agent từ mô tả tool sang một tin nhắn đính kèm giữ cho mô tả tool tĩnh, vì vậy việc kết nối một MCP server hoặc tải một plugin không làm bùng nổ prompt cache cho mọi lần gọi API tiếp theo.
 
-This is a pattern worth internalizing for any system that uses tool definitions with dynamic content. The Anthropic API caches the prompt prefix -- system prompt, tool definitions, and conversation history -- and reuses the cached computation for subsequent requests that share the same prefix. If the tool definition changes between API calls (because an agent was added or an MCP server connected), the entire cache is invalidated. Moving volatile content from the tool definition (which is part of the cached prefix) to an attachment message (which is appended after the cached portion) preserves the cache while still delivering the information to the model.
+Đây là một mẫu đáng ghi nhớ cho bất kỳ hệ thống nào sử dụng định nghĩa tool với nội dung động. Anthropic API cache tiền tố prompt — system prompt, định nghĩa tool, và lịch sử hội thoại — và tái sử dụng tính toán đã cache cho các yêu cầu tiếp theo chia sẻ cùng tiền tố. Nếu định nghĩa tool thay đổi giữa các lần gọi API (vì một agent được thêm hoặc một MCP server được kết nối), toàn bộ cache bị vô hiệu hóa. Chuyển nội dung biến đổi từ định nghĩa tool (là một phần của tiền tố được cache) sang tin nhắn đính kèm (được thêm vào sau phần đã cache) bảo toàn cache trong khi vẫn cung cấp thông tin cho model.
 
-With the tool definition understood, we can now trace what happens when the model actually calls it.
+Với định nghĩa tool đã hiểu, chúng ta có thể truy vết điều gì xảy ra khi model thực sự gọi nó.
 
-### Feature Gating
+### Feature Gating (Kiểm soát Tính Năng)
 
-The sub-agent system has the most complex feature gating in the codebase. At least twelve feature flags and GrowthBook experiments control which agents are available, which parameters appear in the schema, and which code paths are taken:
+Hệ thống sub-agent có feature gating phức tạp nhất trong codebase. Ít nhất mười hai feature flag và thử nghiệm GrowthBook kiểm soát agent nào có sẵn, tham số nào xuất hiện trong schema, và đường code nào được thực thi:
 
-| Feature Gate | Controls |
+| Feature Gate | Điều khiển |
 |-------------|----------|
-| `FORK_SUBAGENT` | Fork agent path |
-| `BUILTIN_EXPLORE_PLAN_AGENTS` | Explore and Plan agents |
+| `FORK_SUBAGENT` | Đường fork agent |
+| `BUILTIN_EXPLORE_PLAN_AGENTS` | Explore và Plan agents |
 | `VERIFICATION_AGENT` | Verification agent |
-| `KAIROS` | `cwd` override, assistant force-async |
-| `TRANSCRIPT_CLASSIFIER` | Handoff classification, `auto` mode override |
-| `PROACTIVE` | Proactive module integration |
+| `KAIROS` | Ghi đè `cwd`, force-async cho assistant |
+| `TRANSCRIPT_CLASSIFIER` | Phân loại handoff, ghi đè chế độ `auto` |
+| `PROACTIVE` | Tích hợp module chủ động |
 
-Each gate uses `feature()` from Bun's dead code elimination system (compile-time) or `getFeatureValue_CACHED_MAY_BE_STALE()` from GrowthBook (runtime A/B testing). The compile-time gates are string-replaced during the build -- when `FORK_SUBAGENT` is `'ant'`, the entire fork code path is included; when it is `'external'`, it may be excluded entirely. The GrowthBook gates allow live experimentation: the `tengu_amber_stoat` experiment can A/B test whether removing Explore and Plan agents changes user behavior, without shipping a new binary.
+Mỗi gate sử dụng `feature()` từ hệ thống loại bỏ code chết của Bun (compile-time) hoặc `getFeatureValue_CACHED_MAY_BE_STALE()` từ GrowthBook (A/B testing runtime). Các gate compile-time được thay thế chuỗi trong quá trình build — khi `FORK_SUBAGENT` là `'ant'`, toàn bộ đường code fork được bao gồm; khi nó là `'external'`, nó có thể bị loại trừ hoàn toàn. Các gate GrowthBook cho phép thử nghiệm trực tiếp: thử nghiệm `tengu_amber_stoat` có thể A/B test xem việc loại bỏ Explore và Plan agents có thay đổi hành vi người dùng không, mà không cần phân phối binary mới.
 
-### The call() Decision Tree
+### Cây Quyết Định call()
 
-Before `runAgent()` is ever invoked, the `call()` method in `AgentTool.tsx` routes the request through a decision tree that determines *what kind* of agent to spawn and *how* to spawn it:
+Trước khi `runAgent()` được gọi, phương thức `call()` trong `AgentTool.tsx` định tuyến yêu cầu qua một cây quyết định xác định *loại* agent nào để spawn và *cách* spawn nó:
 
 ```
-1. Is this a teammate spawn? (team_name + name both set)
-   YES -> spawnTeammate() -> return teammate_spawned
-   NO  -> continue
+1. Đây có phải spawn teammate không? (team_name + name đều được đặt)
+   CÓ -> spawnTeammate() -> return teammate_spawned
+   KHÔNG -> tiếp tục
 
-2. Resolve effective agent type
-   - subagent_type provided -> use it
-   - subagent_type omitted, fork enabled -> undefined (fork path)
-   - subagent_type omitted, fork disabled -> "general-purpose" (default)
+2. Giải quyết loại agent hiệu dụng
+   - subagent_type được cung cấp -> sử dụng nó
+   - subagent_type bị bỏ qua, fork được bật -> undefined (đường fork)
+   - subagent_type bị bỏ qua, fork bị tắt -> "general-purpose" (mặc định)
 
-3. Is this the fork path? (effectiveType === undefined)
-   YES -> Recursive fork guard check -> Use FORK_AGENT definition
+3. Đây có phải đường fork không? (effectiveType === undefined)
+   CÓ -> Kiểm tra fork guard đệ quy -> Sử dụng định nghĩa FORK_AGENT
 
-4. Resolve agent definition from activeAgents list
-   - Filter by permission deny rules
-   - Filter by allowedAgentTypes
-   - Throw if not found or denied
+4. Giải quyết định nghĩa agent từ danh sách activeAgents
+   - Lọc theo quy tắc từ chối quyền
+   - Lọc theo allowedAgentTypes
+   - Ném lỗi nếu không tìm thấy hoặc bị từ chối
 
-5. Check required MCP servers (wait up to 30s for pending)
+5. Kiểm tra MCP server bắt buộc (chờ tối đa 30s nếu đang chờ)
 
-6. Resolve isolation mode (param overrides agent def)
+6. Giải quyết chế độ cách ly (param ghi đè định nghĩa agent)
    - "remote" -> teleportToRemote() -> return remote_launched
    - "worktree" -> createAgentWorktree()
-   - null -> normal execution
+   - null -> thực thi bình thường
 
-7. Determine sync vs async
+7. Xác định đồng bộ hay bất đồng bộ
    shouldRunAsync = run_in_background || selectedAgent.background ||
                     isCoordinator || forceAsync || isProactiveActive
 
-8. Assemble worker tool pool
+8. Tập hợp pool tool worker
 
-9. Build system prompt and prompt messages
+9. Xây dựng system prompt và prompt messages
 
-10. Execute (async -> registerAsyncAgent + void lifecycle; sync -> iterate runAgent)
+10. Thực thi (async -> registerAsyncAgent + void lifecycle; sync -> iterate runAgent)
 ```
 
-Steps 1 through 6 are pure routing -- no agent has been created yet. The actual lifecycle begins at `runAgent()`, which the sync path iterates directly and the async path wraps in `runAsyncAgentLifecycle()`.
+Bước 1 đến 6 là định tuyến thuần túy — chưa có agent nào được tạo. Vòng đời thực sự bắt đầu tại `runAgent()`, mà đường đồng bộ lặp trực tiếp và đường bất đồng bộ bọc trong `runAsyncAgentLifecycle()`.
 
-The routing is done in `call()` rather than `runAgent()` for a reason: `runAgent()` is a pure lifecycle function that does not know about teammates, remote agents, or the fork experiment. It receives a resolved agent definition and executes it. The decision of *which* definition to resolve, *how* to isolate the agent, and *whether* to run synchronously or asynchronously belongs to the layer above. This separation keeps `runAgent()` testable and reusable -- it is called from both the normal AgentTool path and from the async lifecycle wrapper when resuming a backgrounded agent.
+Việc định tuyến được thực hiện trong `call()` thay vì `runAgent()` vì một lý do: `runAgent()` là một hàm vòng đời thuần túy không biết về teammate, agent từ xa, hay thử nghiệm fork. Nó nhận một định nghĩa agent đã giải quyết và thực thi nó. Quyết định *định nghĩa nào* cần giải quyết, *cách* cách ly agent, và *có* chạy đồng bộ hay bất đồng bộ không thuộc về tầng bên trên. Sự tách biệt này giữ cho `runAgent()` có thể test được và tái sử dụng — nó được gọi từ cả đường AgentTool bình thường và từ wrapper vòng đời bất đồng bộ khi tiếp tục một agent đã chạy nền.
 
-The fork guard in step 3 deserves attention. Fork children keep the `Agent` tool in their pool (for cache-identical tool definitions with the parent), but recursive forking would be pathological. Two guards prevent it: `querySource === 'agent:builtin:fork'` (set on the child's context options, survives autocompact) and `isInForkChild(messages)` (scans conversation history for the `<fork-boilerplate>` tag as a fallback). Belt and suspenders -- the primary guard is fast and reliable; the fallback catches edge cases where querySource was not threaded.
+Fork guard ở bước 3 cần chú ý. Fork children giữ tool `Agent` trong pool của chúng (để có định nghĩa tool giống byte với parent), nhưng fork đệ quy sẽ là thảm họa. Hai guard ngăn chặn điều này: `querySource === 'agent:builtin:fork'` (được đặt trên options ngữ cảnh của child, tồn tại sau autocompact) và `isInForkChild(messages)` (quét lịch sử hội thoại tìm tag `<fork-boilerplate>` như phương án dự phòng). Đai và quai — guard chính nhanh và đáng tin cậy; phương án dự phòng bắt các trường hợp cạnh khi querySource không được truyền qua.
 
 ---
 
-## The runAgent Lifecycle
+## Vòng Đời runAgent
 
-`runAgent()` in `runAgent.ts` is an async generator that drives a sub-agent's entire lifecycle. It yields `Message` objects as the agent works. Every sub-agent -- fork, built-in, custom, coordinator worker -- flows through this single function. The function is approximately 400 lines, and every line exists for a reason.
+`runAgent()` trong `runAgent.ts` là một async generator điều khiển toàn bộ vòng đời của một sub-agent. Nó yield các đối tượng `Message` khi agent làm việc. Mọi sub-agent — fork, tích hợp sẵn, tùy chỉnh, coordinator worker — đều đi qua hàm đơn này. Hàm dài khoảng 400 dòng, và mọi dòng đều tồn tại vì một lý do.
 
-The function signature reveals the complexity of the problem:
+Chữ ký hàm tiết lộ độ phức tạp của vấn đề:
 
 ```typescript
 export async function* runAgent({
-  agentDefinition,       // What kind of agent
-  promptMessages,        // What to tell it
-  toolUseContext,        // Parent's execution context
-  canUseTool,           // Permission callback
-  isAsync,              // Background or blocking?
+  agentDefinition,       // Loại agent nào
+  promptMessages,        // Phải nói gì với nó
+  toolUseContext,        // Ngữ cảnh thực thi của parent
+  canUseTool,           // Callback quyền
+  isAsync,              // Nền hay chặn?
   canShowPermissionPrompts,
-  forkContextMessages,  // Parent's history (fork only)
-  querySource,          // Origin tracking
-  override,             // System prompt, abort controller, agent ID overrides
-  model,                // Model override from caller
-  maxTurns,             // Turn limit
-  availableTools,       // Pre-assembled tool pool
-  allowedTools,         // Permission scoping
-  onCacheSafeParams,    // Callback for background summarization
-  useExactTools,        // Fork path: use parent's exact tools
-  worktreePath,         // Isolation directory
-  description,          // Human-readable task description
+  forkContextMessages,  // Lịch sử của parent (chỉ fork)
+  querySource,          // Theo dõi nguồn gốc
+  override,             // Ghi đè system prompt, abort controller, agent ID
+  model,                // Ghi đè model từ người gọi
+  maxTurns,             // Giới hạn lượt
+  availableTools,       // Pool tool đã tập hợp sẵn
+  allowedTools,         // Giới hạn quyền
+  onCacheSafeParams,    // Callback cho tóm tắt nền
+  useExactTools,        // Đường fork: sử dụng tool chính xác của parent
+  worktreePath,         // Thư mục cách ly
+  description,          // Mô tả tác vụ dễ đọc
   // ...
 }: { ... }): AsyncGenerator<Message, void>
 ```
 
-Seventeen parameters. Each one represents a dimension of variation that the lifecycle must handle. This is not over-engineering -- it is the natural consequence of a single function serving fork agents, built-in agents, custom agents, sync agents, async agents, worktree-isolated agents, and coordinator workers. The alternative would be seven different lifecycle functions with duplicated logic, which is worse.
+Mười bảy tham số. Mỗi tham số đại diện cho một chiều biến thể mà vòng đời phải xử lý. Đây không phải over-engineering — đây là hệ quả tự nhiên của một hàm đơn phục vụ fork agent, agent tích hợp sẵn, agent tùy chỉnh, agent đồng bộ, agent bất đồng bộ, agent cách ly worktree, và coordinator worker. Phương án thay thế sẽ là bảy hàm vòng đời khác nhau với logic trùng lặp, điều đó còn tệ hơn.
 
-The `override` object is particularly important -- it is the escape hatch for fork agents and resumed agents that need to inject pre-computed values (system prompt, abort controller, agent ID) into the lifecycle without re-deriving them.
+Đối tượng `override` đặc biệt quan trọng — đây là lối thoát cho fork agent và agent được tiếp tục cần inject các giá trị được tính toán trước (system prompt, abort controller, agent ID) vào vòng đời mà không cần tính toán lại.
 
-Here are the fifteen steps.
+Đây là mười lăm bước.
 
-### Step 1: Model Resolution
+### Bước 1: Giải Quyết Model
 
 ```typescript
 const resolvedAgentModel = getAgentModel(
-  agentDefinition.model,                    // Agent's declared preference
-  toolUseContext.options.mainLoopModel,      // Parent's model
-  model,                                    // Caller's override (from input)
-  permissionMode,                           // Current permission mode
+  agentDefinition.model,                    // Ưu tiên được khai báo của agent
+  toolUseContext.options.mainLoopModel,      // Model của parent
+  model,                                    // Ghi đè của người gọi (từ đầu vào)
+  permissionMode,                           // Chế độ quyền hiện tại
 )
 ```
 
-The resolution chain is: **caller override > agent definition > parent model > default**. The `getAgentModel()` function handles special values like `'inherit'` (use whatever the parent uses) and GrowthBook-gated overrides for specific agent types. The Explore agent, for example, defaults to Haiku for external users -- the cheapest and fastest model, appropriate for a read-only search specialist that runs 34 million times per week.
+Chuỗi giải quyết là: **ghi đè người gọi > định nghĩa agent > model parent > mặc định**. Hàm `getAgentModel()` xử lý các giá trị đặc biệt như `'inherit'` (sử dụng bất cứ thứ gì parent dùng) và các ghi đè được gate bởi GrowthBook cho các loại agent cụ thể. Ví dụ, Explore agent mặc định là Haiku cho người dùng bên ngoài — model rẻ nhất và nhanh nhất, phù hợp cho một chuyên gia tìm kiếm chỉ đọc chạy 34 triệu lần mỗi tuần.
 
-Why this order matters: the caller (the parent model) can override the agent definition's preference by passing a `model` parameter in the tool call. This lets the parent promote a normally-cheap agent to a more capable model for a particularly complex search, or demote an expensive agent when the task is simple. But the agent definition's model is the default, not the parent's -- a Haiku Explore agent should not accidentally inherit the parent's Opus model just because no one specified otherwise.
+Tại sao thứ tự này quan trọng: người gọi (parent model) có thể ghi đè ưu tiên của định nghĩa agent bằng cách truyền tham số `model` trong lời gọi tool. Điều này cho phép parent nâng cấp một agent thường rẻ lên model có năng lực hơn cho một tìm kiếm đặc biệt phức tạp, hoặc hạ cấp một agent đắt khi tác vụ đơn giản. Nhưng model của định nghĩa agent là mặc định, không phải của parent — một Haiku Explore agent không nên vô tình kế thừa model Opus của parent chỉ vì không ai chỉ định khác.
 
-Understanding the model resolution chain is important because it establishes a design principle that recurs throughout the lifecycle: **explicit overrides beat declarations, declarations beat inheritance, inheritance beats defaults.** This same principle governs permission modes, abort controllers, and system prompts. The consistency makes the system predictable -- once you understand one resolution chain, you understand them all.
+Hiểu chuỗi giải quyết model quan trọng vì nó xác lập một nguyên tắc thiết kế tái xuất hiện trong suốt vòng đời: **các ghi đè tường minh thắng khai báo, khai báo thắng kế thừa, kế thừa thắng mặc định.** Cùng nguyên tắc này chi phối chế độ quyền, abort controller, và system prompt. Tính nhất quán làm cho hệ thống dự đoán được — một khi bạn hiểu một chuỗi giải quyết, bạn hiểu tất cả.
 
-### Step 2: Agent ID Creation
+### Bước 2: Tạo Agent ID
 
 ```typescript
 const agentId = override?.agentId ? override.agentId : createAgentId()
 ```
 
-Agent IDs follow the pattern `agent-<hex>` where the hex part is derived from `crypto.randomUUID()`. The branded type `AgentId` prevents accidental string confusion at the type level. The override path exists for resumed agents that need to keep their original ID for transcript continuity.
+Agent ID tuân theo mẫu `agent-<hex>` trong đó phần hex được lấy từ `crypto.randomUUID()`. Kiểu được gắn nhãn `AgentId` ngăn chặn nhầm lẫn chuỗi vô tình ở cấp kiểu. Đường override tồn tại cho các agent được tiếp tục cần giữ ID gốc của chúng để liên tục transcript.
 
-### Step 3: Context Preparation
+### Bước 3: Chuẩn Bị Ngữ Cảnh
 
-Fork agents and fresh agents diverge here:
+Fork agent và agent mới phân kỳ ở đây:
 
 ```typescript
 const contextMessages: Message[] = forkContextMessages
@@ -223,13 +223,13 @@ const agentReadFileState = forkContextMessages !== undefined
   : createFileStateCacheWithSizeLimit(READ_FILE_STATE_CACHE_SIZE)
 ```
 
-For fork agents, the parent's entire conversation history is cloned into `contextMessages`. But there is a critical filter: `filterIncompleteToolCalls()` strips any `tool_use` blocks that lack matching `tool_result` blocks. Without this filter, the API would reject the malformed conversation. This happens when the parent is mid-tool-execution at the moment of forking -- the tool_use has been emitted but the result has not arrived yet.
+Đối với fork agent, toàn bộ lịch sử hội thoại của parent được sao chép vào `contextMessages`. Nhưng có một bộ lọc quan trọng: `filterIncompleteToolCalls()` loại bỏ bất kỳ khối `tool_use` nào thiếu các khối `tool_result` tương ứng. Nếu không có bộ lọc này, API sẽ từ chối hội thoại bị sai định dạng. Điều này xảy ra khi parent đang giữa chừng thực thi tool tại thời điểm fork — tool_use đã được phát ra nhưng kết quả chưa đến.
 
-The file state cache follows the same fork-or-fresh pattern. Fork children get a clone of the parent's cache (they already "know" which files have been read). Fresh agents start empty. The clone is a shallow copy -- file content strings are shared via reference, not duplicated. This matters for memory: a fork child with a 50-file cache does not duplicate 50 file contents, it duplicates 50 pointers. The LRU eviction behavior is independent -- each cache evicts based on its own access pattern.
+Cache trạng thái file tuân theo cùng mẫu fork-or-fresh. Fork children nhận bản sao của cache của parent (chúng đã "biết" file nào đã được đọc). Agent mới bắt đầu trống. Bản sao là shallow copy — các chuỗi nội dung file được chia sẻ qua tham chiếu, không nhân bản. Điều này quan trọng cho bộ nhớ: một fork child với cache 50 file không nhân bản 50 nội dung file, nó nhân bản 50 con trỏ. Hành vi LRU eviction độc lập — mỗi cache evict dựa trên mẫu truy cập của chính nó.
 
-### Step 4: CLAUDE.md Stripping
+### Bước 4: Loại Bỏ CLAUDE.md
 
-Read-only agents like Explore and Plan have `omitClaudeMd: true` in their definitions:
+Các agent chỉ đọc như Explore và Plan có `omitClaudeMd: true` trong định nghĩa của chúng:
 
 ```typescript
 const shouldOmitClaudeMd =
@@ -242,22 +242,22 @@ const resolvedUserContext = shouldOmitClaudeMd
   : baseUserContext
 ```
 
-CLAUDE.md files contain project-specific instructions about commit messages, PR conventions, lint rules, and coding standards. A read-only search agent does not need any of this -- it cannot commit, cannot create PRs, cannot edit files. The parent agent has full context and will interpret the search results. Dropping CLAUDE.md here saves billions of tokens per week across the fleet -- an aggregate cost reduction that justifies the added complexity of conditional context injection.
+Các file CLAUDE.md chứa hướng dẫn dành riêng cho dự án về commit message, quy ước PR, quy tắc lint, và tiêu chuẩn coding. Một agent tìm kiếm chỉ đọc không cần bất kỳ điều nào trong số này — nó không thể commit, không thể tạo PR, không thể chỉnh sửa file. Parent agent có đủ ngữ cảnh và sẽ diễn giải kết quả tìm kiếm. Bỏ CLAUDE.md ở đây tiết kiệm hàng tỷ token mỗi tuần trên toàn fleet — một giảm chi phí tổng hợp biện hộ cho độ phức tạp thêm của việc inject ngữ cảnh có điều kiện.
 
-Similarly, Explore and Plan agents have `gitStatus` stripped from system context. The git status snapshot taken at session start can be up to 40KB and is explicitly labeled as stale. If these agents need git information, they can run `git status` themselves and get fresh data.
+Tương tự, Explore và Plan agent có `gitStatus` bị loại bỏ khỏi ngữ cảnh hệ thống. Snapshot git status được chụp khi bắt đầu phiên có thể lên đến 40KB và được gắn nhãn rõ ràng là stale. Nếu các agent này cần thông tin git, chúng có thể tự chạy `git status` và nhận dữ liệu mới.
 
-These are not premature optimizations. At 34 million Explore spawns per week, every unnecessary token compounds into measurable cost. The kill-switch (`tengu_slim_subagent_claudemd`) defaults to true but can be flipped via GrowthBook if the stripping causes regressions.
+Đây không phải là tối ưu hóa sớm. Ở 34 triệu lần Explore spawn mỗi tuần, mỗi token không cần thiết tích lũy thành chi phí đo lường được. Kill-switch (`tengu_slim_subagent_claudemd`) mặc định là true nhưng có thể lật qua GrowthBook nếu việc loại bỏ gây hồi quy.
 
-### Step 5: Permission Isolation
+### Bước 5: Cách Ly Quyền
 
-This is the most intricate step. Each agent gets a custom `getAppState()` wrapper that overlays its permission configuration onto the parent's state:
+Đây là bước phức tạp nhất. Mỗi agent nhận một wrapper `getAppState()` tùy chỉnh phủ lên cấu hình quyền của nó lên trạng thái của parent:
 
 ```typescript
 const agentGetAppState = () => {
   const state = toolUseContext.getAppState()
   let toolPermissionContext = state.toolPermissionContext
 
-  // Override mode unless parent is in bypassPermissions, acceptEdits, or auto
+  // Ghi đè mode trừ khi parent ở bypassPermissions, acceptEdits, hoặc auto
   if (agentPermissionMode && canOverride) {
     toolPermissionContext = {
       ...toolPermissionContext,
@@ -265,7 +265,7 @@ const agentGetAppState = () => {
     }
   }
 
-  // Auto-deny prompts for agents that can't show UI
+  // Tự động từ chối prompt cho agent không thể hiện UI
   const shouldAvoidPrompts =
     canShowPermissionPrompts !== undefined
       ? !canShowPermissionPrompts
@@ -279,7 +279,7 @@ const agentGetAppState = () => {
     }
   }
 
-  // Scope tool allow rules
+  // Giới hạn quy tắc cho phép tool
   if (allowedTools !== undefined) {
     toolPermissionContext = {
       ...toolPermissionContext,
@@ -294,17 +294,17 @@ const agentGetAppState = () => {
 }
 ```
 
-There are four distinct concerns layered together:
+Có bốn mối quan tâm riêng biệt được xếp lớp cùng nhau:
 
-**Permission mode cascade.** If the parent is in `bypassPermissions`, `acceptEdits`, or `auto` mode, the parent's mode always wins -- the agent definition cannot weaken it. Otherwise, the agent definition's `permissionMode` is applied. This prevents a custom agent from downgrading security when the user has explicitly set a permissive mode for the session.
+**Cascade chế độ quyền.** Nếu parent ở chế độ `bypassPermissions`, `acceptEdits`, hoặc `auto`, chế độ của parent luôn thắng — định nghĩa agent không thể làm yếu nó. Nếu không, `permissionMode` của định nghĩa agent được áp dụng. Điều này ngăn một agent tùy chỉnh hạ cấp bảo mật khi người dùng đã đặt chế độ cho phép tường minh cho phiên.
 
-**Prompt avoidance.** Background agents cannot show permission dialogs -- there is no terminal attached. So `shouldAvoidPermissionPrompts` is set to `true`, which causes the permission system to auto-deny rather than block. The exception is `bubble` mode: these agents surface prompts to the parent's terminal, so they can always show prompts regardless of sync/async status.
+**Tránh prompt.** Agent nền không thể hiển thị dialog quyền — không có terminal được đính kèm. Vì vậy `shouldAvoidPermissionPrompts` được đặt thành `true`, khiến hệ thống quyền tự động từ chối thay vì chặn. Ngoại lệ là chế độ `bubble`: các agent này hiển thị prompt lên terminal của parent, vì vậy chúng luôn có thể hiển thị prompt bất kể trạng thái đồng bộ/bất đồng bộ.
 
-**Automated check ordering.** Background agents that *can* show prompts (bubble mode) set `awaitAutomatedChecksBeforeDialog`. This means the classifier and permission hooks run first; the user is only interrupted if automated resolution fails. For background work, waiting an extra second for the classifier is fine -- the user should not be interrupted unnecessarily.
+**Thứ tự kiểm tra tự động.** Agent nền *có thể* hiển thị prompt (chế độ bubble) đặt `awaitAutomatedChecksBeforeDialog`. Điều này có nghĩa là classifier và permission hook chạy trước; người dùng chỉ bị ngắt nếu giải quyết tự động thất bại. Đối với công việc nền, chờ thêm một giây để classifier chạy là ổn — người dùng không nên bị ngắt quá mức.
 
-**Tool permission scoping.** When `allowedTools` is provided, it replaces the session-level allow rules entirely. This prevents parent approvals from leaking through to scoped agents. But SDK-level permissions (from `--allowedTools` CLI flag) are preserved -- those represent the embedding application's explicit security policy and should apply everywhere.
+**Giới hạn quyền tool.** Khi `allowedTools` được cung cấp, nó thay thế hoàn toàn các quy tắc cho phép cấp phiên. Điều này ngăn chặn các phê duyệt của parent rò rỉ qua các agent có phạm vi. Nhưng các quyền cấp SDK (từ flag CLI `--allowedTools`) được bảo toàn — những quyền đó đại diện cho chính sách bảo mật tường minh của ứng dụng embedding và nên áp dụng ở mọi nơi.
 
-### Step 6: Tool Resolution
+### Bước 6: Giải Quyết Tool
 
 ```typescript
 const resolvedTools = useExactTools
@@ -312,17 +312,17 @@ const resolvedTools = useExactTools
   : resolveAgentTools(agentDefinition, availableTools, isAsync).resolvedTools
 ```
 
-Fork agents use `useExactTools: true`, which passes the parent's tool array through unchanged. This is not just convenience -- it is a cache optimization. Different tool definitions serialize differently (different permission modes produce different tool metadata), and any divergence in the tool block busts the prompt cache. Fork children need byte-identical prefixes.
+Fork agent sử dụng `useExactTools: true`, truyền mảng tool của parent qua không thay đổi. Đây không chỉ là tiện ích — đây là tối ưu hóa cache. Các định nghĩa tool khác nhau serialize khác nhau (các chế độ quyền khác nhau tạo ra metadata tool khác nhau), và bất kỳ sự phân kỳ nào trong khối tool đều phá vỡ prompt cache. Fork children cần tiền tố giống byte.
 
-For normal agents, `resolveAgentTools()` applies a layered filter:
-- `tools: ['*']` means all tools; `tools: ['Read', 'Bash']` means only those
-- `disallowedTools: ['Agent', 'FileEdit']` removes those from the pool
-- Built-in agents and custom agents have different base disallowed tool sets
-- Async agents get filtered through `ASYNC_AGENT_ALLOWED_TOOLS`
+Đối với agent bình thường, `resolveAgentTools()` áp dụng bộ lọc theo tầng:
+- `tools: ['*']` nghĩa là tất cả tool; `tools: ['Read', 'Bash']` nghĩa là chỉ những tool đó
+- `disallowedTools: ['Agent', 'FileEdit']` xóa những tool đó khỏi pool
+- Agent tích hợp sẵn và tùy chỉnh có tập từ chối mặc định khác nhau
+- Agent bất đồng bộ được lọc qua `ASYNC_AGENT_ALLOWED_TOOLS`
 
-The result is that each agent type sees exactly the tools it should have. The Explore agent cannot call FileEdit. The Verification agent cannot call Agent (no recursive spawning from a verifier). Custom agents have a more restrictive default deny list than built-ins.
+Kết quả là mỗi loại agent chỉ thấy đúng những tool nó nên có. Explore agent không thể gọi FileEdit. Verification agent không thể gọi Agent (không spawn đệ quy từ verifier). Agent tùy chỉnh có danh sách từ chối mặc định hạn chế hơn agent tích hợp sẵn.
 
-### Step 7: System Prompt
+### Bước 7: System Prompt
 
 ```typescript
 const agentSystemPrompt = override?.systemPrompt
@@ -335,11 +335,11 @@ const agentSystemPrompt = override?.systemPrompt
     )
 ```
 
-Fork agents receive the parent's pre-rendered system prompt via `override.systemPrompt`. This is threaded from `toolUseContext.renderedSystemPrompt` -- the exact bytes the parent used in its last API call. Recomputing the system prompt via `getSystemPrompt()` could diverge. GrowthBook features might have transitioned from cold to warm between the parent's call and the child's. A single byte difference in the system prompt busts the entire prompt cache prefix.
+Fork agent nhận system prompt đã được render sẵn của parent qua `override.systemPrompt`. Điều này được truyền từ `toolUseContext.renderedSystemPrompt` — các byte chính xác mà parent đã dùng trong lần gọi API cuối cùng. Tính toán lại system prompt qua `getSystemPrompt()` có thể phân kỳ. Các tính năng GrowthBook có thể đã chuyển từ cold sang warm giữa lời gọi của parent và của child. Một byte khác biệt trong system prompt phá vỡ toàn bộ tiền tố prompt cache.
 
-For normal agents, `getAgentSystemPrompt()` calls the agent definition's `getSystemPrompt()` function, then enhances with environment details -- absolute paths, emoji guidance (Claude tends to over-use emojis in certain contexts), and model-specific instructions.
+Đối với agent bình thường, `getAgentSystemPrompt()` gọi hàm `getSystemPrompt()` của định nghĩa agent, sau đó tăng cường với chi tiết môi trường — đường dẫn tuyệt đối, hướng dẫn emoji (Claude có xu hướng dùng emoji quá mức trong một số ngữ cảnh), và hướng dẫn cụ thể theo model.
 
-### Step 8: Abort Controller Isolation
+### Bước 8: Cách Ly Abort Controller
 
 ```typescript
 const agentAbortController = override?.abortController
@@ -349,15 +349,15 @@ const agentAbortController = override?.abortController
     : toolUseContext.abortController
 ```
 
-Three lines, three behaviors:
+Ba dòng, ba hành vi:
 
-- **Override**: Used when resuming a backgrounded agent or for special lifecycle management. Takes precedence.
-- **Async agents get a new, unlinked controller.** When the user presses Escape, the parent's abort controller fires. Async agents should survive this -- they are background work that the user chose to delegate. Their independent controller means they keep running.
-- **Sync agents share the parent's controller.** Escape kills both. The child is blocking the parent; if the user wants to stop, they want to stop everything.
+- **Override**: Dùng khi tiếp tục agent đã chạy nền hoặc cho quản lý vòng đời đặc biệt. Được ưu tiên.
+- **Agent bất đồng bộ nhận controller mới, không được liên kết.** Khi người dùng nhấn Escape, abort controller của parent được kích hoạt. Agent bất đồng bộ nên tồn tại — chúng là công việc nền mà người dùng đã chọn ủy thác. Controller độc lập của chúng có nghĩa là chúng tiếp tục chạy.
+- **Agent đồng bộ chia sẻ controller của parent.** Escape giết cả hai. Child đang chặn parent; nếu người dùng muốn dừng, họ muốn dừng tất cả.
 
-This is one of those decisions that seems obvious in retrospect but would be catastrophic if wrong. An async agent that aborts when the parent aborts would lose all its work every time the user pressed Escape to ask a follow-up question. A sync agent that ignored the parent's abort would leave the user staring at a frozen terminal.
+Đây là một trong những quyết định có vẻ hiển nhiên nhìn lại nhưng sẽ thảm khốc nếu sai. Một agent bất đồng bộ bị abort khi parent abort sẽ mất toàn bộ công việc của nó mỗi khi người dùng nhấn Escape để đặt câu hỏi tiếp theo. Một agent đồng bộ bỏ qua abort của parent sẽ khiến người dùng nhìn chằm chằm vào terminal bị đóng băng.
 
-### Step 9: Hook Registration
+### Bước 9: Đăng Ký Hook
 
 ```typescript
 if (agentDefinition.hooks && hooksAllowedForThisAgent) {
@@ -368,43 +368,43 @@ if (agentDefinition.hooks && hooksAllowedForThisAgent) {
 }
 ```
 
-Agent definitions can declare their own hooks (PreToolUse, PostToolUse, etc.) in frontmatter. These hooks are scoped to the agent's lifecycle via the `agentId` -- they only fire for this agent's tool calls, and they are automatically cleaned up in the `finally` block when the agent terminates.
+Định nghĩa agent có thể khai báo hook riêng của chúng (PreToolUse, PostToolUse, v.v.) trong frontmatter. Các hook này được giới hạn trong vòng đời của agent qua `agentId` — chúng chỉ kích hoạt cho các lời gọi tool của agent này, và chúng được tự động dọn sạch trong khối `finally` khi agent kết thúc.
 
-The `isAgent: true` flag (the final `true` parameter) converts `Stop` hooks to `SubagentStop` hooks. Sub-agents trigger `SubagentStop`, not `Stop`, so the conversion ensures the hooks fire at the right event.
+Flag `isAgent: true` (tham số `true` cuối cùng) chuyển đổi `Stop` hook thành `SubagentStop` hook. Sub-agent kích hoạt `SubagentStop`, không phải `Stop`, vì vậy việc chuyển đổi đảm bảo hook kích hoạt vào đúng sự kiện.
 
-Security matters here. When `strictPluginOnlyCustomization` is active for hooks, only plugin, built-in, and policy-settings agent hooks are registered. User-controlled agents (from `.claude/agents/`) have their hooks silently skipped. This prevents a malicious or misconfigured agent definition from injecting hooks that bypass security controls.
+Bảo mật quan trọng ở đây. Khi `strictPluginOnlyCustomization` được kích hoạt cho hook, chỉ hook của agent plugin, tích hợp sẵn, và policy-settings mới được đăng ký. Agent do người dùng kiểm soát (từ `.claude/agents/`) có hook của chúng bị bỏ qua lặng lẽ. Điều này ngăn một định nghĩa agent độc hại hoặc cấu hình sai inject hook bỏ qua các kiểm soát bảo mật.
 
-### Step 10: Skill Preloading
+### Bước 10: Tải Trước Skill
 
 ```typescript
 const skillsToPreload = agentDefinition.skills ?? []
 if (skillsToPreload.length > 0) {
   const allSkills = await getSkillToolCommands(getProjectRoot())
-  // resolve names, load content, prepend to initialMessages
+  // giải quyết tên, tải nội dung, thêm vào đầu initialMessages
 }
 ```
 
-Agent definitions can specify `skills: ["my-skill"]` in their frontmatter. The resolution tries three strategies: exact match, prefix with the agent's plugin name (e.g., `"my-skill"` becomes `"plugin:my-skill"`), and suffix match on `":skillName"` for plugin-namespaced skills. The three-strategy resolution ensures that skill references work regardless of whether the agent author used the fully-qualified name, the short name, or the plugin-relative name.
+Định nghĩa agent có thể chỉ định `skills: ["my-skill"]` trong frontmatter của chúng. Việc giải quyết thử ba chiến lược: khớp chính xác, tiền tố với tên plugin của agent (ví dụ: `"my-skill"` trở thành `"plugin:my-skill"`), và khớp hậu tố với `":skillName"` cho các skill có namespace plugin. Giải quyết ba chiến lược đảm bảo rằng tham chiếu skill hoạt động bất kể tác giả agent dùng tên đầy đủ, tên ngắn, hay tên tương đối của plugin.
 
-Loaded skills become user messages prepended to the agent's conversation. This means the agent "reads" its skill instructions before seeing the task prompt -- the same mechanism used for slash commands in the main REPL, repurposed for automated skill injection. The skill content is loaded concurrently via `Promise.all()` to minimize startup latency when multiple skills are specified.
+Skill được tải trở thành các tin nhắn user được thêm vào đầu hội thoại của agent. Điều này có nghĩa là agent "đọc" hướng dẫn skill của nó trước khi thấy prompt tác vụ — cơ chế tương tự được dùng cho slash command trong REPL chính, được tái sử dụng cho việc inject skill tự động. Nội dung skill được tải đồng thời qua `Promise.all()` để giảm thiểu độ trễ khởi động khi nhiều skill được chỉ định.
 
-### Step 11: MCP Initialization
+### Bước 11: Khởi Tạo MCP
 
 ```typescript
 const { clients: mergedMcpClients, tools: agentMcpTools, cleanup: mcpCleanup } =
   await initializeAgentMcpServers(agentDefinition, toolUseContext.options.mcpClients)
 ```
 
-Agents can define their own MCP servers in frontmatter, additive to the parent's clients. Two forms are supported:
+Agent có thể định nghĩa MCP server riêng trong frontmatter, cộng thêm vào các client của parent. Hai hình thức được hỗ trợ:
 
-- **Reference by name**: `"slack"` looks up an existing MCP config and gets a shared, memoized client
-- **Inline definition**: `{ "my-server": { command: "...", args: [...] } }` creates a new client that is cleaned up when the agent finishes
+- **Tham chiếu theo tên**: `"slack"` tra cứu một cấu hình MCP hiện có và nhận một client được chia sẻ, memoized
+- **Định nghĩa inline**: `{ "my-server": { command: "...", args: [...] } }` tạo một client mới được dọn sạch khi agent kết thúc
 
-Only newly created (inline) clients are cleaned up. Shared clients are memoized at the parent level and persist beyond the agent's lifetime. This distinction prevents an agent from accidentally tearing down an MCP connection that other agents or the parent are still using.
+Chỉ các client được tạo mới (inline) mới được dọn sạch. Client chia sẻ được memoized ở cấp parent và tồn tại sau vòng đời của agent. Sự phân biệt này ngăn một agent vô tình tháo gỡ kết nối MCP mà các agent khác hoặc parent vẫn đang sử dụng.
 
-The MCP initialization happens *after* hook registration and skill preloading but *before* context creation. This ordering matters: the MCP tools must be merged into the tool pool before `createSubagentContext()` snapshots the tools into the agent's options. Reordering these steps would mean the agent either has no MCP tools or has them but they are not in its tool pool.
+Khởi tạo MCP xảy ra *sau* đăng ký hook và tải trước skill nhưng *trước* khi tạo ngữ cảnh. Thứ tự này quan trọng: các tool MCP phải được merge vào pool tool trước khi `createSubagentContext()` chụp ảnh các tool vào options của agent. Sắp xếp lại các bước này có nghĩa là agent không có tool MCP hoặc có chúng nhưng chúng không có trong pool tool của nó.
 
-### Step 12: Context Creation
+### Bước 12: Tạo Ngữ Cảnh
 
 ```typescript
 const agentToolUseContext = createSubagentContext(toolUseContext, {
@@ -423,28 +423,28 @@ const agentToolUseContext = createSubagentContext(toolUseContext, {
 })
 ```
 
-`createSubagentContext()` in `utils/forkedAgent.ts` assembles the new `ToolUseContext`. The key isolation decisions:
+`createSubagentContext()` trong `utils/forkedAgent.ts` tập hợp `ToolUseContext` mới. Các quyết định cách ly chính:
 
-- **Sync agents share `setAppState`** with the parent. State changes (like permission approvals) are immediately visible to both. The user sees one coherent state.
-- **Async agents get isolated `setAppState`**. The parent's copy is a no-op for the child's writes. But `setAppStateForTasks` reaches the root store -- the child can still update task state (progress, completion) that the UI observes.
-- **Both share `setResponseLength`** for response metrics tracking.
-- **Fork agents inherit `thinkingConfig`** for cache-identical API requests. Normal agents get `{ type: 'disabled' }` -- thinking (extended reasoning tokens) is disabled to control output costs. The parent pays for thinking; the children execute.
+- **Agent đồng bộ chia sẻ `setAppState`** với parent. Các thay đổi trạng thái (như phê duyệt quyền) được nhìn thấy ngay lập tức bởi cả hai. Người dùng thấy một trạng thái nhất quán.
+- **Agent bất đồng bộ được cách ly `setAppState`**. Bản sao của parent là no-op cho các ghi của child. Nhưng `setAppStateForTasks` tiếp cận store gốc — child vẫn có thể cập nhật trạng thái task (tiến trình, hoàn thành) mà UI quan sát.
+- **Cả hai chia sẻ `setResponseLength`** để theo dõi metrics phản hồi.
+- **Fork agent kế thừa `thinkingConfig`** cho các yêu cầu API giống byte. Agent bình thường nhận `{ type: 'disabled' }` — thinking (token suy luận mở rộng) bị vô hiệu hóa để kiểm soát chi phí đầu ra. Parent trả tiền cho thinking; children thực thi.
 
-The `createSubagentContext()` function is worth examining for what it *isolates* versus what it *shares*. The isolation boundary is not all-or-nothing -- it is a carefully chosen set of shared and isolated channels:
+Hàm `createSubagentContext()` đáng xem xét về những gì nó *cách ly* so với những gì nó *chia sẻ*. Ranh giới cách ly không phải tất cả hoặc không gì — nó là một tập hợp được lựa chọn cẩn thận của các kênh chia sẻ và cách ly:
 
-| Concern | Sync Agent | Async Agent |
+| Mối quan tâm | Agent đồng bộ | Agent bất đồng bộ |
 |---------|-----------|-------------|
-| `setAppState` | Shared (parent sees changes) | Isolated (parent's copy is no-op) |
-| `setAppStateForTasks` | Shared | Shared (task state must reach root) |
-| `setResponseLength` | Shared | Shared (metrics need global view) |
-| `readFileState` | Own cache | Own cache |
-| `abortController` | Parent's | Independent |
-| `thinkingConfig` | Fork: inherited / Normal: disabled | Fork: inherited / Normal: disabled |
-| `messages` | Own array | Own array |
+| `setAppState` | Chia sẻ (parent thấy thay đổi) | Cách ly (bản sao của parent là no-op) |
+| `setAppStateForTasks` | Chia sẻ | Chia sẻ (trạng thái task phải đến root) |
+| `setResponseLength` | Chia sẻ | Chia sẻ (metrics cần góc nhìn toàn cục) |
+| `readFileState` | Cache riêng | Cache riêng |
+| `abortController` | Của parent | Độc lập |
+| `thinkingConfig` | Fork: kế thừa / Bình thường: vô hiệu | Fork: kế thừa / Bình thường: vô hiệu |
+| `messages` | Mảng riêng | Mảng riêng |
 
-The asymmetry between `setAppState` (isolated for async) and `setAppStateForTasks` (always shared) is a key design decision. An async agent cannot push state changes to the parent's reactive store -- that would cause the parent's UI to jump unexpectedly. But the agent must still be able to update the global task registry, because that is how the parent knows the background agent has completed. The split channel solves both requirements.
+Sự bất đối xứng giữa `setAppState` (cách ly cho async) và `setAppStateForTasks` (luôn chia sẻ) là một quyết định thiết kế then chốt. Một agent bất đồng bộ không thể đẩy thay đổi trạng thái vào store reactive của parent — điều đó sẽ khiến UI của parent nhảy đột ngột. Nhưng agent vẫn phải có khả năng cập nhật task registry toàn cục, vì đó là cách parent biết agent nền đã hoàn thành. Kênh phân tách giải quyết cả hai yêu cầu.
 
-### Step 13: Cache-Safe Params Callback
+### Bước 13: Callback Cache-Safe Params
 
 ```typescript
 if (onCacheSafeParams) {
@@ -458,9 +458,9 @@ if (onCacheSafeParams) {
 }
 ```
 
-This callback is consumed by background summarization. When an async agent is running, the summarization service can fork the agent's conversation -- using these exact params to construct a cache-identical prefix -- and generate periodic progress summaries without disturbing the main conversation. The params are "cache-safe" because they produce the same API request prefix the agent is using, maximizing cache hits.
+Callback này được dùng bởi tóm tắt nền. Khi một agent bất đồng bộ đang chạy, dịch vụ tóm tắt có thể fork hội thoại của agent — sử dụng các params chính xác này để xây dựng tiền tố giống byte với agent đang dùng — và tạo các tóm tắt tiến trình định kỳ mà không làm xáo trộn hội thoại chính. Các params là "cache-safe" vì chúng tạo ra cùng tiền tố yêu cầu API mà agent đang sử dụng, tối đa hóa cache hit.
 
-### Step 14: The Query Loop
+### Bước 14: Vòng Lặp Query
 
 ```typescript
 try {
@@ -474,148 +474,148 @@ try {
     querySource,
     maxTurns: maxTurns ?? agentDefinition.maxTurns,
   })) {
-    // Forward API request starts for metrics
-    // Yield attachment messages
-    // Record to sidechain transcript
-    // Yield recordable messages to caller
+    // Chuyển tiếp bắt đầu yêu cầu API cho metrics
+    // Yield tin nhắn đính kèm
+    // Ghi vào transcript sidechain
+    // Yield tin nhắn có thể ghi cho người gọi
   }
 }
 ```
 
-The same `query()` function from Chapter 3 drives the sub-agent's conversation. The sub-agent's messages are yielded back to the caller -- either `AgentTool.call()` for sync agents (which iterates the generator inline) or `runAsyncAgentLifecycle()` for async agents (which consumes the generator in a detached async context).
+Cùng hàm `query()` từ Chương 3 điều khiển hội thoại của sub-agent. Các tin nhắn của sub-agent được yield trả lại cho người gọi — `AgentTool.call()` cho agent đồng bộ (lặp generator inline) hoặc `runAsyncAgentLifecycle()` cho agent bất đồng bộ (tiêu thụ generator trong ngữ cảnh async tách biệt).
 
-Each yielded message is recorded to a sidechain transcript via `recordSidechainTranscript()` -- an append-only JSONL file per agent. This enables resume: if the session is interrupted, the agent can be reconstructed from its transcript. The recording is `O(1)` per message, appending only the new message with a reference to the previous UUID for chain continuity.
+Mỗi tin nhắn được yield được ghi vào transcript sidechain qua `recordSidechainTranscript()` — một file JSONL append-only trên mỗi agent. Điều này kích hoạt resume: nếu phiên bị gián đoạn, agent có thể được tái tạo từ transcript của nó. Việc ghi là `O(1)` trên mỗi tin nhắn, chỉ thêm tin nhắn mới với tham chiếu đến UUID trước đó để liên tục chuỗi.
 
-### Step 15: Cleanup
+### Bước 15: Dọn Dẹp
 
-The `finally` block runs on normal completion, abort, or error. It is the most comprehensive cleanup sequence in the codebase:
+Khối `finally` chạy khi hoàn thành bình thường, abort, hoặc lỗi. Đây là chuỗi dọn dẹp toàn diện nhất trong codebase:
 
 ```typescript
 finally {
-  await mcpCleanup()                              // Tear down agent-specific MCP servers
-  clearSessionHooks(rootSetAppState, agentId)      // Remove agent-scoped hooks
-  cleanupAgentTracking(agentId)                    // Prompt cache tracking state
-  agentToolUseContext.readFileState.clear()         // Release file state cache memory
-  initialMessages.length = 0                        // Release fork context (GC hint)
-  unregisterPerfettoAgent(agentId)                 // Perfetto trace hierarchy
-  clearAgentTranscriptSubdir(agentId)              // Transcript subdir mapping
-  rootSetAppState(prev => {                        // Remove agent's todo entries
+  await mcpCleanup()                              // Tháo gỡ MCP server dành riêng cho agent
+  clearSessionHooks(rootSetAppState, agentId)      // Xóa hook có phạm vi agent
+  cleanupAgentTracking(agentId)                    // Trạng thái theo dõi prompt cache
+  agentToolUseContext.readFileState.clear()         // Giải phóng bộ nhớ cache trạng thái file
+  initialMessages.length = 0                        // Giải phóng ngữ cảnh fork (gợi ý GC)
+  unregisterPerfettoAgent(agentId)                 // Phân cấp trace Perfetto
+  clearAgentTranscriptSubdir(agentId)              // Ánh xạ thư mục con transcript
+  rootSetAppState(prev => {                        // Xóa các mục todo của agent
     const { [agentId]: _removed, ...todos } = prev.todos
     return { ...prev, todos }
   })
-  killShellTasksForAgent(agentId, ...)             // Kill orphaned bash processes
+  killShellTasksForAgent(agentId, ...)             // Giết các bash process mồ côi
 }
 ```
 
-Every subsystem the agent touched during its lifetime gets cleaned up. MCP connections, hooks, cache tracking, file state, perfetto tracing, todo entries, and orphaned shell processes. The comment about "whale sessions" spawning hundreds of agents is telling -- without this cleanup, each agent would leave small leaks that accumulate into measurable memory pressure over long sessions.
+Mọi hệ thống con mà agent đã chạm vào trong suốt vòng đời của nó đều được dọn sạch. Kết nối MCP, hook, theo dõi cache, trạng thái file, tracing perfetto, mục todo, và các shell process mồ côi. Bình luận về "whale session" spawn hàng trăm agent rất đáng chú ý — nếu không có dọn dẹp này, mỗi agent sẽ để lại rò rỉ nhỏ tích lũy thành áp lực bộ nhớ đo lường được trong các phiên dài.
 
-The `initialMessages.length = 0` line is a manual GC hint. For fork agents, `initialMessages` contains the parent's entire conversation history. Setting the length to zero releases those references so the garbage collector can reclaim the memory. In a session with a 200K-token context that spawns five fork children, that is a megabyte of duplicated message objects per child.
+Dòng `initialMessages.length = 0` là gợi ý GC thủ công. Đối với fork agent, `initialMessages` chứa toàn bộ lịch sử hội thoại của parent. Đặt độ dài về không giải phóng các tham chiếu đó để garbage collector có thể lấy lại bộ nhớ. Trong một phiên với ngữ cảnh 200K token sinh ra năm fork child, đó là một megabyte đối tượng tin nhắn nhân bản trên mỗi child.
 
-There is a lesson here about resource management in long-running agent systems. Each of the cleanup steps addresses a different kind of leak: MCP connections (file descriptors), hooks (memory in the app state store), file state caches (in-memory file content), Perfetto registrations (tracing metadata), todo entries (reactive state keys), and shell processes (OS-level processes). An agent interacts with many subsystems during its lifetime, and each subsystem must be notified when the agent is done. The `finally` block is the single place where all these notifications happen, and the generator protocol guarantees it runs. This is why the generator-based architecture is not just a convenience -- it is a correctness requirement.
+Có một bài học ở đây về quản lý tài nguyên trong các hệ thống agent chạy dài. Mỗi bước dọn dẹp giải quyết một loại rò rỉ khác nhau: kết nối MCP (file descriptor), hook (bộ nhớ trong app state store), cache trạng thái file (nội dung file in-memory), đăng ký Perfetto (metadata tracing), mục todo (key trạng thái reactive), và shell process (process cấp OS). Một agent tương tác với nhiều hệ thống con trong vòng đời của nó, và mỗi hệ thống con phải được thông báo khi agent hoàn thành. Khối `finally` là nơi duy nhất tất cả các thông báo này xảy ra, và giao thức generator đảm bảo nó chạy. Đây là lý do kiến trúc dựa trên generator không chỉ là tiện ích — đây là yêu cầu về tính đúng đắn.
 
-### The Generator Chain
+### Chuỗi Generator
 
-Before examining the built-in agent types, it is worth stepping back to see the structural pattern that makes all of this work. The entire sub-agent system is built on async generators. The chain flows:
+Trước khi xem xét các loại agent tích hợp sẵn, đáng dừng lại để thấy mẫu cấu trúc làm cho tất cả điều này hoạt động. Toàn bộ hệ thống sub-agent được xây dựng trên async generator. Chuỗi chảy:
 
 ```mermaid
 graph TD
-    subgraph Sync Path
-        S1[AgentTool.call] -->|iterates inline| S2[runAgent generator]
-        S2 -->|yield* query| S3[Child query loop]
-        S3 -->|messages| S2
-        S2 -->|final result| S1
-        S1 -->|tool_result| S4[Parent query loop]
+    subgraph Đường Đồng Bộ
+        S1[AgentTool.call] -->|lặp inline| S2[runAgent generator]
+        S2 -->|yield* query| S3[Vòng lặp query child]
+        S3 -->|tin nhắn| S2
+        S2 -->|kết quả cuối| S1
+        S1 -->|tool_result| S4[Vòng lặp query parent]
     end
 
-    subgraph Async Path
-        A1[AgentTool.call] -->|detaches| A2[runAsyncAgentLifecycle]
-        A2 -->|wraps| A3[runAgent generator]
-        A3 -->|yield* query| A4[Child query loop]
-        A1 -->|immediate return| A5[Parent continues]
-        A4 -->|completion| A6[Task notification]
-        A6 -->|injected| A5
+    subgraph Đường Bất Đồng Bộ
+        A1[AgentTool.call] -->|tách biệt| A2[runAsyncAgentLifecycle]
+        A2 -->|bọc| A3[runAgent generator]
+        A3 -->|yield* query| A4[Vòng lặp query child]
+        A1 -->|return ngay| A5[Parent tiếp tục]
+        A4 -->|hoàn thành| A6[Thông báo task]
+        A6 -->|inject| A5
     end
 
-    subgraph Fork Path
-        F1[AgentTool.call] -->|detaches, forced async| F2[runAsyncAgentLifecycle]
-        F2 -->|wraps| F3[runAgent generator]
-        F3 -->|yield* query with\nbyte-identical prefix| F4[Child query loop]
-        F1 -->|immediate return| F5[Parent continues]
-        F4 -->|completion| F6[Task notification]
+    subgraph Đường Fork
+        F1[AgentTool.call] -->|tách biệt, ép async| F2[runAsyncAgentLifecycle]
+        F2 -->|bọc| F3[runAgent generator]
+        F3 -->|yield* query với\ntiền tố giống byte| F4[Vòng lặp query child]
+        F1 -->|return ngay| F5[Parent tiếp tục]
+        F4 -->|hoàn thành| F6[Thông báo task]
     end
 ```
 
-This generator-based architecture enables four critical capabilities:
+Kiến trúc dựa trên generator này kích hoạt bốn khả năng quan trọng:
 
-**Streaming.** Messages flow through the system incrementally. The parent (or the async lifecycle wrapper) can observe each message as it is produced -- updating progress indicators, forwarding metrics, recording transcripts -- without buffering the entire conversation.
+**Streaming.** Tin nhắn chảy qua hệ thống tăng dần. Parent (hoặc wrapper vòng đời async) có thể quan sát mỗi tin nhắn khi nó được tạo ra — cập nhật chỉ báo tiến trình, chuyển tiếp metrics, ghi transcript — mà không cần buffer toàn bộ hội thoại.
 
-**Cancellation.** Returning the async iterator triggers the `finally` block in `runAgent()`. The fifteen-step cleanup runs regardless of whether the agent completed normally, was aborted by the user, or threw an error. JavaScript's async generator protocol guarantees this.
+**Hủy bỏ.** Return async iterator kích hoạt khối `finally` trong `runAgent()`. Dọn dẹp mười lăm bước chạy bất kể agent hoàn thành bình thường, bị người dùng abort, hay ném lỗi. Giao thức async generator của JavaScript đảm bảo điều này.
 
-**Backgrounding.** A sync agent that is taking too long can be backgrounded mid-execution. The iterator is handed off from the foreground (where `AgentTool.call()` is iterating it) to an async context (where `runAsyncAgentLifecycle()` takes over). The agent does not restart -- it continues from where it was.
+**Chạy nền.** Một agent đồng bộ đang mất quá nhiều thời gian có thể được chạy nền giữa chừng thực thi. Iterator được chuyển từ foreground (nơi `AgentTool.call()` đang lặp nó) sang ngữ cảnh async (nơi `runAsyncAgentLifecycle()` tiếp quản). Agent không khởi động lại — nó tiếp tục từ nơi nó dừng.
 
-**Progress tracking.** Each yielded message is an observation point. The async lifecycle wrapper uses these observation points to update the task state machine, compute progress percentages, and generate notifications when the agent completes.
+**Theo dõi tiến trình.** Mỗi tin nhắn được yield là một điểm quan sát. Wrapper vòng đời async sử dụng các điểm quan sát này để cập nhật máy trạng thái task, tính phần trăm tiến trình, và tạo thông báo khi agent hoàn thành.
 
 ---
 
-## Built-In Agent Types
+## Các Loại Agent Tích Hợp Sẵn
 
-Built-in agents are registered via `getBuiltInAgents()` in `builtInAgents.ts`. The registry is dynamic -- which agents are available depends on feature flags, GrowthBook experiments, and the session's entrypoint type. Six built-in agents ship with the system, each optimized for a specific class of work.
+Agent tích hợp sẵn được đăng ký qua `getBuiltInAgents()` trong `builtInAgents.ts`. Registry là động — agent nào có sẵn phụ thuộc vào feature flag, thử nghiệm GrowthBook, và loại entrypoint của phiên. Sáu agent tích hợp sẵn được phân phối cùng hệ thống, mỗi loại được tối ưu hóa cho một loại công việc cụ thể.
 
-### General-Purpose
+### General-Purpose (Đa Năng)
 
-The default agent when `subagent_type` is omitted and fork is not active. Full tool access, no CLAUDE.md omission, model determined by `getDefaultSubagentModel()`. Its system prompt positions it as a completion-oriented worker: "Complete the task fully -- don't gold-plate, but don't leave it half-done." It includes guidelines for search strategy (broad first, then narrow) and file creation discipline (never create files unless the task requires it).
+Agent mặc định khi `subagent_type` bị bỏ qua và fork không được kích hoạt. Toàn quyền truy cập tool, không bỏ qua CLAUDE.md, model được xác định bởi `getDefaultSubagentModel()`. System prompt của nó định vị nó là worker hướng hoàn thành: "Hoàn thành tác vụ đầy đủ — đừng gold-plate, nhưng cũng đừng bỏ dở." Nó bao gồm hướng dẫn về chiến lược tìm kiếm (rộng trước, rồi thu hẹp) và kỷ luật tạo file (không bao giờ tạo file trừ khi tác vụ yêu cầu).
 
-This is the workhorse. When the model does not know what kind of agent it needs, it gets a general-purpose agent that can do everything the parent can do, minus spawning its own sub-agents. The "minus spawning" restriction is important: without it, a general-purpose child could spawn its own children, which could spawn theirs, creating an exponential fan-out that burns through API budget in seconds. The `Agent` tool is in the default disallowed list for good reason.
+Đây là con ngựa kéo. Khi model không biết mình cần loại agent nào, nó nhận được một agent đa năng có thể làm mọi thứ parent có thể làm, trừ spawn sub-agent của chính nó. Hạn chế "trừ spawn" này quan trọng: nếu không có nó, một general-purpose child có thể spawn children của chính nó, và children đó có thể spawn children của chúng, tạo ra fan-out theo cấp số nhân đốt cháy ngân sách API trong vài giây. Tool `Agent` nằm trong danh sách từ chối mặc định là có lý do.
 
-### Explore
+### Explore (Tìm Kiếm)
 
-A read-only search specialist. Uses Haiku (the cheapest, fastest model). Omits CLAUDE.md and git status. Has `FileEdit`, `FileWrite`, `NotebookEdit`, and `Agent` removed from its tool pool, enforced at both the tooling level and via a `=== CRITICAL: READ-ONLY MODE ===` section in its system prompt.
+Một chuyên gia tìm kiếm chỉ đọc. Sử dụng Haiku (model rẻ nhất, nhanh nhất). Bỏ qua CLAUDE.md và git status. Có `FileEdit`, `FileWrite`, `NotebookEdit`, và `Agent` bị xóa khỏi pool tool của nó, được thực thi ở cả cấp tooling và qua phần `=== CRITICAL: READ-ONLY MODE ===` trong system prompt của nó.
 
-The Explore agent is the most aggressively optimized built-in because it is the most frequently spawned -- 34 million times per week across the fleet. It is marked as a one-shot agent (`ONE_SHOT_BUILTIN_AGENT_TYPES`), which means the agentId, SendMessage instructions, and usage trailer are skipped from its prompt, saving approximately 135 characters per invocation. At 34 million invocations, those 135 characters add up to roughly 4.6 billion characters per week of saved prompt tokens.
+Explore agent được tối ưu hóa tích cực nhất trong số các agent tích hợp sẵn vì nó được spawn thường xuyên nhất — 34 triệu lần mỗi tuần trên toàn fleet. Nó được đánh dấu là agent một lần (`ONE_SHOT_BUILTIN_AGENT_TYPES`), có nghĩa là agentId, hướng dẫn SendMessage, và trailer sử dụng bị bỏ qua khỏi prompt của nó, tiết kiệm khoảng 135 ký tự mỗi lần gọi. Ở 34 triệu lần gọi, 135 ký tự đó cộng lại thành khoảng 4,6 tỷ ký tự mỗi tuần token prompt được tiết kiệm.
 
-Availability is gated by the `BUILTIN_EXPLORE_PLAN_AGENTS` feature flag AND the `tengu_amber_stoat` GrowthBook experiment, which A/B tests the impact of removing these specialized agents.
+Tính khả dụng được gate bởi feature flag `BUILTIN_EXPLORE_PLAN_AGENTS` VÀ thử nghiệm GrowthBook `tengu_amber_stoat`, A/B test tác động của việc xóa các agent chuyên biệt này.
 
-### Plan
+### Plan (Lập Kế Hoạch)
 
-A software architect agent. Same read-only tool set as Explore but uses `'inherit'` for its model (same capability as the parent). Its system prompt guides it through a structured four-step process: Understand Requirements, Explore Thoroughly, Design Solution, Detail the Plan. It must end with a "Critical Files for Implementation" list.
+Một agent kiến trúc sư phần mềm. Cùng bộ tool chỉ đọc như Explore nhưng sử dụng `'inherit'` cho model (cùng năng lực với parent). System prompt của nó hướng dẫn qua quy trình bốn bước có cấu trúc: Hiểu Yêu Cầu, Khám Phá Kỹ Lưỡng, Thiết Kế Giải Pháp, Chi Tiết Kế Hoạch. Nó phải kết thúc với danh sách "File Quan Trọng Để Triển Khai".
 
-The Plan agent inherits the parent's model because architecture requires the same reasoning capability as implementation. You do not want a Haiku-class model making design decisions that an Opus-class model will have to execute. The model mismatch would produce plans that the executing agent cannot follow -- or worse, plans that sound plausible but are subtly wrong in ways that only a more capable model would catch.
+Plan agent kế thừa model của parent vì kiến trúc đòi hỏi cùng khả năng suy luận như triển khai. Bạn không muốn một model cấp Haiku đưa ra quyết định thiết kế mà một model cấp Opus sẽ phải thực thi. Sự không khớp model sẽ tạo ra các kế hoạch mà agent thực thi không thể theo — hoặc tệ hơn, các kế hoạch có vẻ hợp lý nhưng sai tinh tế theo những cách chỉ một model có năng lực hơn mới phát hiện được.
 
-Same availability gate as Explore (`BUILTIN_EXPLORE_PLAN_AGENTS` + `tengu_amber_stoat`).
+Cùng cổng tính khả dụng như Explore (`BUILTIN_EXPLORE_PLAN_AGENTS` + `tengu_amber_stoat`).
 
-### Verification
+### Verification (Xác Minh)
 
-The adversarial tester. Read-only tools, `'inherit'` model, always runs in background (`background: true`), displayed in red in the terminal. Its system prompt is the most elaborate of any built-in agent at approximately 130 lines.
+Tester đối nghịch. Tool chỉ đọc, model `'inherit'`, luôn chạy ở nền (`background: true`), hiển thị màu đỏ trong terminal. System prompt của nó là đầy đủ nhất trong bất kỳ agent tích hợp sẵn nào ở khoảng 130 dòng.
 
-What makes the Verification agent interesting is its anti-avoidance programming. The prompt explicitly lists excuses the model might reach for and instructs it to "recognize them and do the opposite." Every check must include a "Command run" block with actual terminal output -- no hand-waving, no "this should work." The agent must include at least one adversarial probe (concurrency, boundary, idempotency, orphan cleanup). And before reporting a failure, it must check whether the behavior is intentional or handled elsewhere.
+Điều làm Verification agent thú vị là lập trình chống né tránh của nó. Prompt liệt kê rõ ràng những lý do model có thể đưa ra và hướng dẫn nó "nhận ra chúng và làm ngược lại." Mỗi kiểm tra phải bao gồm khối "Command run" với đầu ra terminal thực sự — không hand-waving, không "cái này nên hoạt động." Agent phải bao gồm ít nhất một probe đối nghịch (đồng thời, ranh giới, idempotency, dọn dẹp mồ côi). Và trước khi báo cáo lỗi, nó phải kiểm tra xem hành vi có phải cố ý hoặc được xử lý ở nơi khác không.
 
-The `criticalSystemReminder_EXPERIMENTAL` field injects a reminder after every tool result, reinforcing that this is verification-only. This is a guardrail against the model drifting from "verify" to "fix" -- a tendency that would undermine the entire purpose of an independent verification pass. Language models have a strong inclination to be helpful, and "helpful" in most contexts means "fix the problem." The Verification agent's entire value proposition depends on resisting that inclination.
+Trường `criticalSystemReminder_EXPERIMENTAL` inject nhắc nhở sau mỗi kết quả tool, củng cố rằng đây chỉ là xác minh. Đây là lan can chống lại model trôi từ "xác minh" sang "sửa" — một xu hướng sẽ phá hoại toàn bộ mục đích của lượt xác minh độc lập. Các language model có xu hướng mạnh mẽ muốn hữu ích, và "hữu ích" trong hầu hết ngữ cảnh có nghĩa là "sửa vấn đề." Toàn bộ mệnh đề giá trị của Verification agent phụ thuộc vào việc chống lại xu hướng đó.
 
-The `background: true` flag means the Verification agent always runs asynchronously. The parent does not wait for verification results -- it continues working while the verifier probes in the background. When the verifier finishes, a notification appears with the results. This mirrors how human code review works: the developer does not stop coding while the reviewer reads their PR.
+Flag `background: true` có nghĩa là Verification agent luôn chạy bất đồng bộ. Parent không chờ kết quả xác minh — nó tiếp tục làm việc trong khi verifier probe ở nền. Khi verifier kết thúc, thông báo xuất hiện với kết quả. Điều này phản chiếu cách code review của con người hoạt động: developer không ngừng coding trong khi reviewer đọc PR của họ.
 
-Availability is gated by the `VERIFICATION_AGENT` feature flag AND the `tengu_hive_evidence` GrowthBook experiment.
+Tính khả dụng được gate bởi feature flag `VERIFICATION_AGENT` VÀ thử nghiệm GrowthBook `tengu_hive_evidence`.
 
-### Claude Code Guide
+### Claude Code Guide (Hướng Dẫn)
 
-A documentation-fetching agent for questions about Claude Code itself, the Claude Agent SDK, and the Claude API. Uses Haiku, runs with `dontAsk` permission mode (no user prompts needed -- it only reads documentation), and has two hardcoded documentation URLs.
+Một agent tìm kiếm tài liệu cho các câu hỏi về bản thân Claude Code, Claude Agent SDK, và Claude API. Sử dụng Haiku, chạy với chế độ quyền `dontAsk` (không cần prompt người dùng — chỉ đọc tài liệu), và có hai URL tài liệu được hardcoded.
 
-Its `getSystemPrompt()` is unique because it receives the `toolUseContext` and dynamically includes context about the project's custom skills, custom agents, configured MCP servers, plugin commands, and user settings. This lets it answer "how do I configure X?" by knowing what is already configured.
+`getSystemPrompt()` của nó là duy nhất vì nó nhận `toolUseContext` và động thêm ngữ cảnh về skill tùy chỉnh của dự án, agent tùy chỉnh, MCP server được cấu hình, lệnh plugin, và cài đặt người dùng. Điều này cho phép nó trả lời "làm thế nào để cấu hình X?" bằng cách biết những gì đã được cấu hình.
 
-Excluded when the entrypoint is SDK (TypeScript, Python, or CLI), since SDK users are not asking Claude Code how to use Claude Code. They are building their own tools on top of it.
+Bị loại trừ khi entrypoint là SDK (TypeScript, Python, hoặc CLI), vì người dùng SDK không hỏi Claude Code cách sử dụng Claude Code. Họ đang xây dựng công cụ của riêng họ trên đỉnh nó.
 
-The Guide agent is an interesting case study in agent design because it is the only built-in agent whose system prompt is dynamic in a way that depends on the user's project. It needs to know what is configured to answer "how do I configure X?" effectively. This makes its `getSystemPrompt()` function more complex than the others, but the trade-off is worth it -- a documentation agent that does not know what the user has already set up gives worse answers than one that does.
+Guide agent là một case study thú vị trong thiết kế agent vì nó là agent tích hợp sẵn duy nhất có system prompt động theo cách phụ thuộc vào dự án của người dùng. Nó cần biết những gì được cấu hình để trả lời "làm thế nào để cấu hình X?" một cách hiệu quả. Điều này làm hàm `getSystemPrompt()` của nó phức tạp hơn các agent khác, nhưng sự đánh đổi là xứng đáng — một agent tài liệu không biết người dùng đã thiết lập gì đưa ra câu trả lời kém hơn so với agent biết điều đó.
 
-### Statusline Setup
+### Statusline Setup (Cấu Hình Thanh Trạng Thái)
 
-A specialized agent for configuring the terminal status line. Uses Sonnet, displayed in orange, limited to `Read` and `Edit` tools only. Knows how to convert shell PS1 escape sequences to shell commands, write to `~/.claude/settings.json`, and handle the `statusLine` command's JSON input format.
+Một agent chuyên biệt để cấu hình status line của terminal. Sử dụng Sonnet, hiển thị màu cam, giới hạn chỉ với tool `Read` và `Edit`. Biết cách chuyển đổi PS1 escape sequence của shell sang lệnh shell, ghi vào `~/.claude/settings.json`, và xử lý định dạng đầu vào JSON của lệnh `statusLine`.
 
-This is the most narrowly-scoped built-in agent -- it exists because status line configuration is a self-contained domain with specific formatting rules that would clutter a general-purpose agent's context. Always available, no feature gate.
+Đây là agent tích hợp sẵn có phạm vi hẹp nhất — nó tồn tại vì cấu hình status line là một domain tự chứa với các quy tắc định dạng cụ thể sẽ làm lộn xộn ngữ cảnh của agent đa năng. Luôn có sẵn, không có feature gate.
 
-The Statusline Setup agent illustrates an important principle: **sometimes a specialized agent is better than a general-purpose agent with more context.** A general-purpose agent given the status line documentation as context would probably configure it correctly. But it would also be more expensive (bigger model), slower (more context to process), and more likely to get confused by the interaction between status line syntax and the task at hand. A dedicated Sonnet agent with Read and Edit tools and a focused system prompt does the job faster, cheaper, and more reliably.
+Statusline Setup agent minh họa một nguyên tắc quan trọng: **đôi khi một agent chuyên biệt tốt hơn agent đa năng với nhiều ngữ cảnh hơn.** Một agent đa năng được cung cấp tài liệu status line làm ngữ cảnh có thể cấu hình nó đúng. Nhưng nó cũng sẽ đắt hơn (model lớn hơn), chậm hơn (nhiều ngữ cảnh hơn để xử lý), và dễ bị nhầm lẫn hơn bởi sự tương tác giữa cú pháp status line và tác vụ đang thực hiện. Một agent Sonnet chuyên dụng với tool Read và Edit và system prompt tập trung làm công việc nhanh hơn, rẻ hơn, và đáng tin cậy hơn.
 
-### The Worker Agent (Coordinator Mode)
+### Worker Agent (Chế Độ Coordinator)
 
-Not in the `built-in/` directory but loaded dynamically when coordinator mode is active:
+Không có trong thư mục `built-in/` nhưng được tải động khi chế độ coordinator được kích hoạt:
 
 ```typescript
 if (isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_MODE)) {
@@ -624,23 +624,23 @@ if (isEnvTruthy(process.env.CLAUDE_CODE_COORDINATOR_MODE)) {
 }
 ```
 
-The worker agent replaces all standard built-in agents in coordinator mode. It has a single type `"worker"` and full tool access. This simplification is deliberate -- when a coordinator is orchestrating workers, the coordinator decides what each worker does. The worker does not need the specialization of Explore or Plan; it needs the flexibility to do whatever the coordinator assigns.
+Worker agent thay thế tất cả agent tích hợp sẵn chuẩn trong chế độ coordinator. Nó có một loại `"worker"` và toàn quyền truy cập tool. Sự đơn giản hóa này là có chủ ý — khi một coordinator đang điều phối các worker, coordinator quyết định mỗi worker làm gì. Worker không cần sự chuyên biệt của Explore hay Plan; nó cần sự linh hoạt để làm bất cứ điều gì coordinator giao.
 
 ---
 
-## Fork Agents
+## Fork Agent
 
-Fork agents -- where the child inherits the parent's full conversation history, system prompt, and tool array for prompt cache exploitation -- are the subject of Chapter 9. The fork path triggers when the model omits `subagent_type` from the Agent tool call and the fork experiment is active. Every design decision in the fork system traces back to a single goal: byte-identical API request prefixes across parallel children, enabling 90% cache discounts on shared context.
+Fork agent — nơi child kế thừa toàn bộ lịch sử hội thoại, system prompt, và mảng tool của parent để khai thác prompt cache — là chủ đề của Chương 9. Đường fork được kích hoạt khi model bỏ qua `subagent_type` từ lời gọi tool Agent và thử nghiệm fork được kích hoạt. Mọi quyết định thiết kế trong hệ thống fork đều bắt nguồn từ một mục tiêu duy nhất: tiền tố yêu cầu API giống byte trên các child song song, cho phép giảm giá 90% cache trên ngữ cảnh chia sẻ.
 
 ---
 
-## Agent Definitions from Frontmatter
+## Định Nghĩa Agent Từ Frontmatter
 
-Users and plugins can define custom agents by placing markdown files in `.claude/agents/`. The frontmatter schema supports the full range of agent configuration:
+Người dùng và plugin có thể định nghĩa agent tùy chỉnh bằng cách đặt file markdown vào `.claude/agents/`. Schema frontmatter hỗ trợ toàn bộ phạm vi cấu hình agent:
 
 ```yaml
 ---
-description: "When to use this agent"
+description: "Khi nào sử dụng agent này"
 tools:
   - Read
   - Bash
@@ -667,87 +667,87 @@ isolation: worktree
 effort: high
 ---
 
-# My Custom Agent
+# Agent Tùy Chỉnh Của Tôi
 
-You are a specialized agent for...
+Bạn là một agent chuyên biệt dành cho...
 ```
 
-The markdown body becomes the agent's system prompt. The frontmatter fields map directly to the `AgentDefinition` interface that `runAgent()` consumes. The loading pipeline in `loadAgentsDir.ts` validates the frontmatter against `AgentJsonSchema`, resolves the source (user, plugin, or policy), and registers the agent in the available agents list.
+Phần body markdown trở thành system prompt của agent. Các trường frontmatter ánh xạ trực tiếp vào giao diện `AgentDefinition` mà `runAgent()` tiêu thụ. Pipeline tải trong `loadAgentsDir.ts` xác thực frontmatter với `AgentJsonSchema`, giải quyết nguồn (người dùng, plugin, hoặc policy), và đăng ký agent vào danh sách agent có sẵn.
 
-Four sources of agent definitions exist, in priority order:
+Bốn nguồn định nghĩa agent tồn tại, theo thứ tự ưu tiên:
 
-1. **Built-in agents** -- hardcoded in TypeScript, always available (subject to feature gates)
-2. **User agents** -- markdown files in `.claude/agents/`
-3. **Plugin agents** -- loaded via `loadPluginAgents()`
-4. **Policy agents** -- loaded via organizational policy settings
+1. **Agent tích hợp sẵn** — được hardcoded trong TypeScript, luôn có sẵn (tùy thuộc vào feature gate)
+2. **Agent người dùng** — file markdown trong `.claude/agents/`
+3. **Agent plugin** — được tải qua `loadPluginAgents()`
+4. **Agent policy** — được tải qua cài đặt policy tổ chức
 
-When the model calls `Agent` with a `subagent_type`, the system resolves the name against this combined list, filtering by permission rules (deny rules for `Agent(AgentName)`) and by `allowedAgentTypes` from the tool spec. If the requested agent type is not found or is denied, the tool call fails with an error.
+Khi model gọi `Agent` với `subagent_type`, hệ thống giải quyết tên với danh sách kết hợp này, lọc theo quy tắc quyền (quy tắc từ chối cho `Agent(AgentName)`) và theo `allowedAgentTypes` từ tool spec. Nếu loại agent được yêu cầu không được tìm thấy hoặc bị từ chối, lời gọi tool thất bại với lỗi.
 
-This design means that organizations can ship custom agents via plugins (a code review agent, a security audit agent, a deployment agent) and have them appear seamlessly alongside the built-in agents. The model sees them in the same list, with the same interface, and delegates to them the same way.
+Thiết kế này có nghĩa là các tổ chức có thể phân phối agent tùy chỉnh qua plugin (agent review code, agent kiểm tra bảo mật, agent deployment) và chúng xuất hiện liền mạch bên cạnh các agent tích hợp sẵn. Model thấy chúng trong cùng danh sách, với cùng giao diện, và ủy thác cho chúng theo cùng cách.
 
-The power of frontmatter-defined agents is that they require zero TypeScript. A team lead who wants a "PR review" agent writes a markdown file with the right frontmatter, drops it in `.claude/agents/`, and it appears in every team member's agent list on their next session. The system prompt is the markdown body. The tool restrictions, model preference, and permission mode are declared in YAML. The `runAgent()` lifecycle handles everything else -- the same fifteen steps, the same cleanup, the same isolation guarantees.
+Sức mạnh của agent được định nghĩa bởi frontmatter là chúng không cần TypeScript. Một team lead muốn agent "PR review" viết một file markdown với frontmatter đúng, thả nó vào `.claude/agents/`, và nó xuất hiện trong danh sách agent của mỗi thành viên nhóm vào phiên tiếp theo của họ. System prompt là body markdown. Các hạn chế tool, ưu tiên model, và chế độ quyền được khai báo trong YAML. Vòng đời `runAgent()` xử lý mọi thứ khác — cùng mười lăm bước, cùng dọn dẹp, cùng đảm bảo cách ly.
 
-This also means that agent definitions are version-controlled alongside the codebase. A repository can ship agents tailored to its architecture, conventions, and tooling. The agents evolve with the code. When the team adopts a new testing framework, the verification agent's prompt is updated in the same commit that adds the framework dependency.
+Điều này cũng có nghĩa là định nghĩa agent được version control cùng với codebase. Một repository có thể phân phối các agent được điều chỉnh cho kiến trúc, quy ước, và tooling của nó. Các agent phát triển cùng với code. Khi nhóm áp dụng framework test mới, system prompt của verification agent được cập nhật trong cùng commit bổ thêm dependency framework.
 
-There is one important security consideration: the trust boundary. User agents (from `.claude/agents/`) are user-controlled -- their hooks, MCP servers, and tool configurations are subject to `strictPluginOnlyCustomization` restrictions when those policies are active. Plugin agents and policy agents are admin-trusted and bypass these restrictions. Built-in agents are part of the Claude Code binary itself. The system tracks the `source` of each agent definition precisely so that security policies can distinguish between "the user wrote this" and "the organization approved this."
+Có một điều quan trọng về bảo mật cần xem xét: ranh giới tin tưởng. Agent người dùng (từ `.claude/agents/`) do người dùng kiểm soát — hook, MCP server, và cấu hình tool của chúng tuân theo các hạn chế `strictPluginOnlyCustomization` khi các policy đó được kích hoạt. Agent plugin và policy agent được quản trị viên tin tưởng và bỏ qua các hạn chế này. Agent tích hợp sẵn là một phần của binary Claude Code. Hệ thống theo dõi chính xác `source` của mỗi định nghĩa agent để các policy bảo mật có thể phân biệt giữa "người dùng đã viết cái này" và "tổ chức đã phê duyệt cái này."
 
-The `source` field is not just metadata -- it gates real behavior. When a plugin-only policy is active for MCP, user agent frontmatter that declares MCP servers is silently skipped (the MCP connections are not established). When a plugin-only policy is active for hooks, user agent frontmatter hooks are not registered. The agent still runs -- it just runs without the untrusted extensions. This is a principle of graceful degradation: the agent is useful even when its full capabilities are restricted by policy.
+Trường `source` không chỉ là metadata — nó gate hành vi thực sự. Khi một policy plugin-only đang hoạt động cho MCP, frontmatter agent người dùng khai báo MCP server bị bỏ qua lặng lẽ (các kết nối MCP không được thiết lập). Khi policy plugin-only đang hoạt động cho hook, frontmatter hook của agent người dùng không được đăng ký. Agent vẫn chạy — nó chỉ chạy mà không có các phần mở rộng không được tin tưởng. Đây là nguyên tắc giảm cấp duyên dáng: agent vẫn hữu ích ngay cả khi các khả năng đầy đủ của nó bị hạn chế bởi policy.
 
 ---
 
-## Apply This: Designing Agent Types
+## Áp Dụng Điều Này: Thiết Kế Các Loại Agent
 
-The built-in agents demonstrate a pattern language for agent design. If you are building a system that spawns sub-agents -- whether using Claude Code's AgentTool directly or designing your own multi-agent architecture -- the design space breaks down into five dimensions.
+Các agent tích hợp sẵn minh họa một ngôn ngữ mẫu cho thiết kế agent. Nếu bạn đang xây dựng một hệ thống spawn sub-agent — dù sử dụng AgentTool của Claude Code trực tiếp hay thiết kế kiến trúc đa agent của riêng bạn — không gian thiết kế chia thành năm chiều.
 
-### Dimension 1: What Can It See?
+### Chiều 1: Nó Có Thể Thấy Gì?
 
-The combination of `omitClaudeMd`, git status stripping, and skill preloading controls the agent's awareness. Read-only agents see less (they do not need project conventions). Specialized agents see more (preloaded skills inject domain knowledge).
+Sự kết hợp của `omitClaudeMd`, loại bỏ git status, và tải trước skill kiểm soát nhận thức của agent. Agent chỉ đọc thấy ít hơn (chúng không cần quy ước dự án). Agent chuyên biệt thấy nhiều hơn (skill được tải trước inject kiến thức domain).
 
-The key insight is that context is not free. Every token in the system prompt, user context, or conversation history costs money and displaces working memory. Claude Code strips CLAUDE.md from Explore agents not because those instructions are harmful, but because they are irrelevant -- and irrelevance at 34 million spawns per week becomes a line item on the infrastructure bill. When designing your own agent types, ask: "What does this agent need to know to do its job?" and strip everything else.
+Hiểu biết then chốt là ngữ cảnh không miễn phí. Mỗi token trong system prompt, user context, hoặc lịch sử hội thoại đều tốn tiền và chiếm working memory. Claude Code loại bỏ CLAUDE.md khỏi Explore agent không phải vì những hướng dẫn đó có hại, mà vì chúng không liên quan — và sự không liên quan ở 34 triệu lần spawn mỗi tuần trở thành một mục trong hóa đơn cơ sở hạ tầng. Khi thiết kế các loại agent của riêng bạn, hỏi: "Agent này cần biết gì để thực hiện công việc của nó?" và loại bỏ mọi thứ khác.
 
-### Dimension 2: What Can It Do?
+### Chiều 2: Nó Có Thể Làm Gì?
 
-The `tools` and `disallowedTools` fields set hard boundaries. The Verification agent cannot edit files. The Explore agent cannot write anything. The General-Purpose agent can do everything except spawn sub-agents of its own.
+Các trường `tools` và `disallowedTools` đặt ranh giới cứng. Verification agent không thể chỉnh sửa file. Explore agent không thể ghi bất cứ thứ gì. General-Purpose agent có thể làm mọi thứ trừ spawn sub-agent của chính nó.
 
-Tool restrictions serve two purposes: **safety** (the Verification agent cannot accidentally "fix" what it finds, preserving its independence) and **focus** (an agent with fewer tools spends less time deciding which tool to use). The pattern of combining tool-level restrictions with system prompt guidance (Explore's `=== CRITICAL: READ-ONLY MODE ===`) is defense in depth -- the tools enforce the boundary mechanically, and the prompt explains *why* the boundary exists so the model does not waste turns trying to work around it.
+Hạn chế tool phục vụ hai mục đích: **an toàn** (Verification agent không thể vô tình "sửa" những gì nó tìm thấy, bảo toàn tính độc lập của nó) và **tập trung** (một agent với ít tool hơn dành ít thời gian hơn để quyết định tool nào cần dùng). Mẫu kết hợp hạn chế cấp tool với hướng dẫn system prompt (của Explore: `=== CRITICAL: READ-ONLY MODE ===`) là bảo vệ theo chiều sâu — các tool thực thi ranh giới về mặt cơ học, và prompt giải thích *tại sao* ranh giới tồn tại để model không lãng phí lượt cố gắng lách qua nó.
 
-### Dimension 3: How Does It Interact with the User?
+### Chiều 3: Nó Tương Tác Với Người Dùng Như Thế Nào?
 
-The `permissionMode` and `canShowPermissionPrompts` settings determine whether the agent asks for permission, auto-denies, or bubbles prompts to the parent's terminal. Background agents that cannot interrupt the user must either work within pre-approved boundaries or bubble.
+Các cài đặt `permissionMode` và `canShowPermissionPrompts` xác định liệu agent có hỏi xin phép, tự động từ chối, hay hiển thị prompt lên terminal của parent. Agent nền không thể ngắt người dùng phải hoặc làm việc trong các ranh giới đã được phê duyệt sẵn hoặc bubble.
 
-The `awaitAutomatedChecksBeforeDialog` setting is a nuance worth understanding. Background agents that *can* show prompts (bubble mode) wait for the classifier and permission hooks to run before interrupting the user. This means the user is only interrupted for genuinely ambiguous permissions -- not for things the automated system could have resolved. In a multi-agent system where five background agents are running simultaneously, this is the difference between a usable interface and a permission-prompt barrage.
+Cài đặt `awaitAutomatedChecksBeforeDialog` là một sắc thái đáng hiểu. Agent nền *có thể* hiển thị prompt (chế độ bubble) chờ classifier và permission hook chạy trước khi ngắt người dùng. Điều này có nghĩa là người dùng chỉ bị ngắt cho các quyền thực sự mơ hồ — không phải những thứ hệ thống tự động có thể đã giải quyết. Trong một hệ thống đa agent nơi năm agent nền đang chạy đồng thời, đây là sự khác biệt giữa một giao diện có thể dùng được và một cơn mưa permission-prompt.
 
-### Dimension 4: How Does It Relate to the Parent?
+### Chiều 4: Nó Liên Quan Đến Parent Như Thế Nào?
 
-Sync agents block the parent and share its state. Async agents run independently with their own abort controller. Fork agents inherit the full conversation context. The choice shapes both the user experience (does the parent wait?) and the system behavior (does Escape kill the child?).
+Agent đồng bộ chặn parent và chia sẻ trạng thái của nó. Agent bất đồng bộ chạy độc lập với abort controller của chính nó. Fork agent kế thừa ngữ cảnh hội thoại đầy đủ. Lựa chọn định hình cả trải nghiệm người dùng (parent có chờ không?) và hành vi hệ thống (Escape có giết child không?).
 
-The abort controller decision in Step 8 crystallizes this: sync agents share the parent's controller (Escape kills both), async agents get their own (Escape leaves them running). Fork agents go further -- they inherit the parent's system prompt, tool array, and message history to maximize prompt cache sharing. Each relationship type has a clear use case: sync for sequential delegation ("do this then I'll continue"), async for parallel work ("do this while I do something else"), and fork for context-heavy delegation ("you know everything I know, now go handle this part").
+Quyết định abort controller ở Bước 8 kết tinh điều này: agent đồng bộ chia sẻ controller của parent (Escape giết cả hai), agent bất đồng bộ có controller riêng (Escape để chúng tiếp tục chạy). Fork agent đi xa hơn — chúng kế thừa system prompt, mảng tool, và lịch sử tin nhắn của parent để tối đa hóa chia sẻ prompt cache. Mỗi loại quan hệ có một trường hợp sử dụng rõ ràng: đồng bộ cho ủy thác tuần tự ("làm cái này rồi tôi sẽ tiếp tục"), bất đồng bộ cho công việc song song ("làm cái này trong khi tôi làm thứ khác"), và fork cho ủy thác nhiều ngữ cảnh ("bạn biết mọi thứ tôi biết, bây giờ hãy xử lý phần này").
 
-### Dimension 5: How Expensive Is It?
+### Chiều 5: Nó Tốn Kém Bao Nhiêu?
 
-The model choice, thinking config, and context size all contribute to cost. Haiku for cheap read-only work. Sonnet for moderate tasks. Inherit-from-parent for tasks requiring the parent's reasoning capability. Thinking is disabled for non-fork agents to control output token costs -- the parent pays for reasoning; the children execute.
+Lựa chọn model, thinking config, và kích thước ngữ cảnh đều góp phần vào chi phí. Haiku cho công việc chỉ đọc rẻ. Sonnet cho tác vụ vừa phải. Kế thừa từ parent cho tác vụ đòi hỏi khả năng suy luận của parent. Thinking bị vô hiệu hóa cho agent không phải fork để kiểm soát chi phí token đầu ra — parent trả tiền cho suy luận; children thực thi.
 
-The economic dimension is often an afterthought in multi-agent system design, but it is central to Claude Code's architecture. An Explore agent that used Opus instead of Haiku would work fine for any individual invocation. But at 34 million invocations per week, the model choice is a multiplicative cost factor. The one-shot optimization that saves 135 characters per Explore invocation translates to 4.6 billion characters per week of saved prompt tokens. These are not micro-optimizations -- they are the difference between a viable product and an unaffordable one.
+Chiều kinh tế thường là suy nghĩ sau trong thiết kế hệ thống đa agent, nhưng nó trung tâm trong kiến trúc của Claude Code. Một Explore agent dùng Opus thay vì Haiku sẽ hoạt động tốt cho bất kỳ lời gọi riêng lẻ nào. Nhưng ở 34 triệu lần gọi mỗi tuần, lựa chọn model là một yếu tố nhân chi phí. Tối ưu hóa một lần tiết kiệm 135 ký tự mỗi lần gọi Explore chuyển thành 4,6 tỷ ký tự mỗi tuần token prompt được tiết kiệm. Đây không phải là tối ưu hóa vi mô — chúng là sự khác biệt giữa một sản phẩm khả thi và một sản phẩm không thể mua được.
 
-### The Unified Lifecycle
+### Vòng Đời Hợp Nhất
 
-The `runAgent()` lifecycle implements all five dimensions through its fifteen steps, assembling a unique execution environment for each agent type from the same set of building blocks. The result is a system where spawning a sub-agent is not "run another copy of the parent." It is the creation of a precisely-scoped, resource-controlled, isolated execution context -- tailored to the work at hand, and cleaned up completely when the work is done.
+Vòng đời `runAgent()` triển khai tất cả năm chiều thông qua mười lăm bước của nó, lắp ráp một môi trường thực thi được phạm vi hóa độc đáo cho mỗi loại agent từ cùng một tập hợp các building block. Kết quả là một hệ thống trong đó spawn một sub-agent không phải "chạy một bản sao khác của parent." Đó là việc tạo ra một ngữ cảnh thực thi được phạm vi hóa chính xác, được kiểm soát tài nguyên, cách ly — được điều chỉnh cho công việc đang thực hiện, và được dọn sạch hoàn toàn khi công việc hoàn thành.
 
-The architectural elegance is in the uniformity. Whether the agent is a Haiku-powered read-only searcher or an Opus-powered fork child with full tool access and bubble permissions, it flows through the same fifteen steps. The steps do not branch based on agent type -- they parameterize. Model resolution picks the right model. Context preparation picks the right file state. Permission isolation picks the right mode. The agent type is not encoded in control flow; it is encoded in configuration. And that is what makes the system extensible: adding a new agent type means writing a definition, not modifying the lifecycle.
+Sự thanh lịch kiến trúc nằm ở tính đồng nhất. Dù agent là một agent tìm kiếm chỉ đọc được cung cấp bởi Haiku hay một fork child được cung cấp bởi Opus với toàn quyền truy cập tool và quyền bubble, nó đi qua cùng mười lăm bước. Các bước không phân nhánh dựa trên loại agent — chúng tham số hóa. Giải quyết model chọn đúng model. Chuẩn bị ngữ cảnh chọn đúng trạng thái file. Cách ly quyền chọn đúng chế độ. Loại agent không được mã hóa trong control flow; nó được mã hóa trong cấu hình. Và đó là điều làm cho hệ thống có thể mở rộng: thêm một loại agent mới có nghĩa là viết một định nghĩa, không phải sửa đổi vòng đời.
 
-### The Design Space Summarized
+### Tóm Tắt Không Gian Thiết Kế
 
-The six built-in agents cover a spectrum:
+Sáu agent tích hợp sẵn bao phủ một phổ:
 
-| Agent | Model | Tools | Context | Sync/Async | Purpose |
+| Agent | Model | Tool | Ngữ cảnh | Đồng bộ/Bất đồng bộ | Mục đích |
 |-------|-------|-------|---------|------------|---------|
-| General-Purpose | Default | All | Full | Either | Workhorse delegation |
-| Explore | Haiku | Read-only | Stripped | Sync | Fast, cheap search |
-| Plan | Inherit | Read-only | Stripped | Sync | Architecture design |
-| Verification | Inherit | Read-only | Full | Always async | Adversarial testing |
-| Guide | Haiku | Read + Web | Dynamic | Sync | Documentation lookup |
-| Statusline | Sonnet | Read + Edit | Minimal | Sync | Config task |
+| General-Purpose | Mặc định | Tất cả | Đầy đủ | Cả hai | Ủy thác đa năng |
+| Explore | Haiku | Chỉ đọc | Đã cắt bớt | Đồng bộ | Tìm kiếm nhanh, rẻ |
+| Plan | Kế thừa | Chỉ đọc | Đã cắt bớt | Đồng bộ | Thiết kế kiến trúc |
+| Verification | Kế thừa | Chỉ đọc | Đầy đủ | Luôn bất đồng bộ | Test đối nghịch |
+| Guide | Haiku | Đọc + Web | Động | Đồng bộ | Tra cứu tài liệu |
+| Statusline | Sonnet | Đọc + Chỉnh sửa | Tối thiểu | Đồng bộ | Tác vụ cấu hình |
 
-No two agents make the same choices across all five dimensions. Each is optimized for its specific use case. And the `runAgent()` lifecycle handles all of them through the same fifteen steps, parameterized by the agent definition. This is the power of the architecture: the lifecycle is a universal machine, and the agent definitions are the programs that run on it.
+Không có hai agent nào đưa ra cùng lựa chọn trên tất cả năm chiều. Mỗi loại được tối ưu hóa cho trường hợp sử dụng cụ thể của nó. Và vòng đời `runAgent()` xử lý tất cả chúng thông qua cùng mười lăm bước, được tham số hóa bởi định nghĩa agent. Đây là sức mạnh của kiến trúc: vòng đời là một máy toàn năng, và các định nghĩa agent là các chương trình chạy trên nó.
 
-The next chapter examines fork agents in depth -- the prompt cache exploitation mechanism that makes parallel delegation economically viable. Chapter 10 then follows with the orchestration layer: how async agents report progress through the task state machine, how the parent retrieves results, and how the coordinator pattern orchestrates dozens of agents working toward a single goal. If this chapter was about *creating* agents, Chapter 9 is about making them cheap, and Chapter 10 is about *managing* them.
+Chương tiếp theo xem xét fork agent chuyên sâu — cơ chế khai thác prompt cache làm cho ủy thác song song về mặt kinh tế khả thi. Chương 10 sau đó đề cập đến tầng điều phối: cách agent bất đồng bộ báo cáo tiến trình thông qua máy trạng thái task, cách parent thu hồi kết quả, và cách mẫu coordinator điều phối hàng chục agent làm việc hướng đến một mục tiêu duy nhất. Nếu chương này nói về *tạo ra* agent, Chương 9 nói về việc làm cho chúng rẻ, và Chương 10 nói về *quản lý* chúng.

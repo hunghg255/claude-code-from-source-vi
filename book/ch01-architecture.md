@@ -1,139 +1,139 @@
-# Chapter 1: The Architecture of an AI Agent
+# Chương 1: Kiến trúc của một AI Agent
 
-## What You're Looking At
+## Bạn đang nhìn vào gì
 
-A traditional CLI is a function. It takes arguments, does work, and exits. `grep` does not decide to also run `sed`. `curl` does not open a file and patch it based on what it downloaded. The contract is simple: one command, one action, deterministic output.
+Một CLI truyền thống là một hàm. Nó nhận đối số, thực hiện công việc, và thoát. `grep` không tự quyết định chạy thêm `sed`. `curl` không mở file và vá nó dựa trên những gì nó tải về. Hợp đồng rất đơn giản: một lệnh, một hành động, đầu ra xác định.
 
-An agentic CLI breaks every part of that contract. It takes a natural language prompt, decides what tools to use, executes them in whatever order the situation demands, evaluates the results, and loops until the task is done or the user stops it. The "program" is not a fixed sequence of instructions -- it is a loop around a language model that generates its own instruction sequence at runtime. The tool calls are the side effects. The model's reasoning is the control flow.
+Một agentic CLI (giao diện dòng lệnh tác nhân) phá vỡ toàn bộ hợp đồng đó. Nó nhận một prompt ngôn ngữ tự nhiên, tự quyết định dùng tool nào, thực thi chúng theo thứ tự mà tình huống đòi hỏi, đánh giá kết quả, và lặp lại cho đến khi nhiệm vụ hoàn thành hoặc người dùng dừng lại. "Chương trình" không phải là một chuỗi lệnh cố định — nó là một vòng lặp xung quanh một language model (mô hình ngôn ngữ) tự tạo ra chuỗi lệnh của chính nó tại runtime. Các lời gọi tool là các side effect. Lý luận của model là luồng điều khiển (control flow).
 
-Claude Code is Anthropic's production implementation of this idea: a TypeScript monolith of nearly two thousand files that turns a terminal into a full development environment powered by Claude. It shipped to hundreds of thousands of developers, which means every architectural decision carries real-world consequences. This chapter gives you the mental model. Six abstractions define the entire system. A single data flow connects them. Once you internalize the golden path from keystroke to final output, every subsequent chapter is a zoom into one segment of that path.
+Claude Code là triển khai production của Anthropic cho ý tưởng này: một monolith TypeScript gần hai nghìn file biến một terminal thành môi trường phát triển đầy đủ được cấp nguồn bởi Claude. Nó được phát hành đến hàng trăm nghìn lập trình viên, nghĩa là mọi quyết định kiến trúc đều mang hậu quả thực tế. Chương này cho bạn mô hình tư duy. Sáu abstraction (lớp trừu tượng) định nghĩa toàn bộ hệ thống. Một luồng dữ liệu duy nhất kết nối chúng. Khi bạn đã nội tâm hóa con đường vàng từ lần nhấn phím đến đầu ra cuối cùng, mỗi chương tiếp theo là một cái zoom vào một đoạn của con đường đó.
 
-What follows is a retrospective decomposition -- these six abstractions were not designed upfront on a whiteboard. They emerged from the pressures of shipping a production agent to a large user base. Understanding them as they are, not as they were planned, sets the right expectations for the rest of the book.
+Những gì tiếp theo là một phân tích hồi cứu — sáu abstraction này không được thiết kế sẵn trên bảng trắng. Chúng xuất hiện từ áp lực của việc phát hành một agent production đến tệp người dùng lớn. Hiểu chúng như chúng đang là, không phải như chúng đã được lên kế hoạch, đặt ra kỳ vọng đúng đắn cho phần còn lại của cuốn sách.
 
 ---
 
-## The Six Key Abstractions
+## Sáu Abstraction Chính
 
-Claude Code is built on six core abstractions. Everything else -- the 400+ utility files, the forked terminal renderer, the vim emulation, the cost tracker -- exists to support these six.
+Claude Code được xây dựng trên sáu abstraction cốt lõi. Tất cả mọi thứ khác — hơn 400 file utility, renderer terminal được fork, giả lập vim, bộ theo dõi chi phí — đều tồn tại để hỗ trợ sáu thứ này.
 
 ```mermaid
 graph TD
-    User([User]) --> REPL["REPL (Ink/React)<br/>Input, display, keybindings"]
-    REPL --> QL["Query Loop<br/>Async generator, yields Messages"]
-    QL --> TS["Tool System<br/>40+ tools, Tool&lt;I,O,P&gt;"]
-    QL --> SL["State Layer<br/>Bootstrap STATE + AppState store"]
-    TS -->|tool results| QL
-    QL -->|spawns| Tasks["Tasks<br/>Sub-agents, state machines"]
-    Tasks -->|own query loop| QL
-    QL -->|fires| Hooks["Hooks<br/>27 lifecycle events"]
-    Hooks -->|can block tools| TS
-    Memory["Memory<br/>CLAUDE.md, MEMORY.md<br/>LLM-powered relevance"] -->|injected into system prompt| QL
+    User([Người dùng]) --> REPL["REPL (Ink/React)<br/>Input, hiển thị, keybinding"]
+    REPL --> QL["Vòng lặp Query<br/>Async generator, yields Message"]
+    QL --> TS["Hệ thống Tool<br/>40+ tool, Tool&lt;I,O,P&gt;"]
+    QL --> SL["Tầng State<br/>Bootstrap STATE + AppState store"]
+    TS -->|kết quả tool| QL
+    QL -->|sinh ra| Tasks["Tasks<br/>Sub-agent, state machine"]
+    Tasks -->|vòng lặp query riêng| QL
+    QL -->|kích hoạt| Hooks["Hooks<br/>27 sự kiện lifecycle"]
+    Hooks -->|có thể chặn tool| TS
+    Memory["Memory<br/>CLAUDE.md, MEMORY.md<br/>LLM-powered relevance"] -->|được inject vào system prompt| QL
 ```
 
-Here is what each one does and why it exists.
+Đây là những gì mỗi thứ làm và tại sao nó tồn tại.
 
-**1. The Query Loop** (`query.ts`, ~1,700 lines). An async generator that is the heartbeat of the entire system. It streams a model response, collects tool calls, executes them, appends results to the message history, and loops. Every interaction -- REPL, SDK, sub-agent, headless `--print` -- flows through this single function. It yields `Message` objects that the UI consumes. Its return type is a discriminated union called `Terminal` that encodes exactly why the loop stopped: normal completion, user abort, token budget exhaustion, stop hook intervention, max turns, or unrecoverable error. The generator pattern -- rather than callbacks or event emitters -- gives natural backpressure, clean cancellation, and typed terminal states. Chapter 5 covers the loop's internals in full.
+**1. Vòng lặp Query** (`query.ts`, ~1.700 dòng). Một async generator là nhịp tim của toàn bộ hệ thống. Nó stream một phản hồi từ model, thu thập các lời gọi tool, thực thi chúng, gắn thêm kết quả vào lịch sử tin nhắn, và lặp lại. Mọi tương tác — REPL, SDK, sub-agent, headless `--print` — đều chạy qua hàm đơn này. Nó yield các đối tượng `Message` mà UI tiêu thụ. Kiểu trả về của nó là một discriminated union (kiểu hợp nhất phân biệt) được gọi là `Terminal` mã hóa chính xác lý do vòng lặp dừng: hoàn thành bình thường, người dùng hủy, cạn kiệt token budget, can thiệp stop hook, đạt max turns, hoặc lỗi không thể phục hồi. Pattern generator — thay vì callback hay event emitter — cho backpressure tự nhiên, hủy bỏ sạch sẽ, và các trạng thái terminal có kiểu. Chương 5 bao gồm nội bộ của vòng lặp đầy đủ.
 
-**2. The Tool System** (`Tool.ts`, `tools.ts`, `services/tools/`). A tool is anything the agent can do in the world: read a file, run a shell command, edit code, search the web. That simplicity of purpose hides significant machinery. Each tool implements a rich interface covering identity, schema, execution, permissions, and rendering. Tools are not just functions -- they carry their own permission logic, concurrency declarations, progress reporting, and UI rendering. The system partitions tool calls into concurrent and serial batches, and a streaming executor starts concurrency-safe tools before the model even finishes its response. Chapter 6 covers the full tool interface and execution pipeline.
+**2. Hệ thống Tool** (`Tool.ts`, `tools.ts`, `services/tools/`). Một tool là bất cứ thứ gì agent có thể làm trong thế giới: đọc file, chạy lệnh shell, chỉnh sửa code, tìm kiếm web. Sự đơn giản của mục đích đó ẩn giấu cơ chế đáng kể. Mỗi tool triển khai một interface phong phú bao gồm danh tính, schema, thực thi, quyền hạn, và rendering. Tool không chỉ là các hàm — chúng mang logic quyền hạn riêng, khai báo concurrency, báo cáo tiến trình, và rendering UI. Hệ thống phân vùng các lời gọi tool thành batch đồng thời và tuần tự, và một streaming executor bắt đầu các tool an toàn về concurrency trước khi model thậm chí hoàn thành phản hồi của nó. Chương 6 bao gồm interface tool đầy đủ và pipeline thực thi.
 
-**3. Tasks** (`Task.ts`, `tasks/`). Tasks are background work units -- primarily sub-agents. They follow a state machine: `pending -> running -> completed | failed | killed`. The `AgentTool` spawns a new `query()` generator with its own message history, tool set, and permission mode. Tasks give Claude Code its recursive capability: an agent can delegate to sub-agents, which can delegate further.
+**3. Tasks** (`Task.ts`, `tasks/`). Task là các đơn vị công việc nền — chủ yếu là sub-agent. Chúng tuân theo một state machine: `pending -> running -> completed | failed | killed`. `AgentTool` sinh ra một generator `query()` mới với lịch sử tin nhắn, bộ tool, và chế độ quyền hạn riêng. Task trao cho Claude Code khả năng đệ quy: một agent có thể ủy quyền cho sub-agent, những sub-agent đó có thể ủy quyền tiếp.
 
-**4. State** (two layers). The system maintains state at two levels. A mutable singleton (`STATE`) holds ~80 fields of session-level infrastructure: working directory, model configuration, cost tracking, telemetry counters, session ID. It is set once at startup and mutated directly -- no reactivity. A minimal reactive store (34 lines, Zustand-shaped) drives the UI: messages, input mode, tool approvals, progress indicators. The separation is intentional: infrastructure state changes rarely and does not need to trigger re-renders; UI state changes constantly and must. Chapter 3 covers the two-tier architecture in depth.
+**4. State** (hai tầng). Hệ thống duy trì state ở hai cấp độ. Một singleton có thể thay đổi (`STATE`) giữ ~80 trường cơ sở hạ tầng cấp phiên: thư mục làm việc, cấu hình model, theo dõi chi phí, bộ đếm telemetry, session ID. Nó được đặt một lần khi khởi động và được thay đổi trực tiếp — không có reactivity. Một reactive store tối giản (34 dòng, hình dạng Zustand) điều khiển UI: tin nhắn, chế độ input, phê duyệt tool, chỉ báo tiến trình. Sự tách biệt là có chủ ý: state cơ sở hạ tầng thay đổi hiếm khi và không cần kích hoạt re-render; state UI thay đổi liên tục và phải. Chương 3 bao gồm kiến trúc hai tầng chuyên sâu.
 
-**5. Memory** (`memdir/`). The agent's persistent context across sessions. Three tiers: project-level (`CLAUDE.md` files in the repo), user-level (`~/.claude/MEMORY.md`), and team-level (shared via symlinks). At session start, the system scans for all memory files, parses frontmatter, and an LLM selects which memories are relevant to the current conversation. Memory is how Claude Code "remembers" your codebase conventions, architectural decisions, and debugging history.
+**5. Memory** (`memdir/`). Ngữ cảnh liên tục của agent qua các phiên làm việc. Ba tầng: cấp dự án (các file `CLAUDE.md` trong repo), cấp người dùng (`~/.claude/MEMORY.md`), và cấp nhóm (chia sẻ qua symlink). Khi bắt đầu phiên, hệ thống quét tất cả các file memory, phân tích frontmatter, và một LLM chọn những memory nào liên quan đến cuộc trò chuyện hiện tại. Memory là cách Claude Code "nhớ" các quy ước codebase, quyết định kiến trúc, và lịch sử debug của bạn.
 
-**6. Hooks** (`hooks/`, `utils/hooks/`). User-defined lifecycle interceptors that fire at 27 distinct events across 4 execution types: shell commands, single-shot LLM prompts, multi-turn agent conversations, and HTTP webhooks. Hooks can block tool execution, modify inputs, inject additional context, or short-circuit the entire query loop. The permission system itself is partially implemented through hooks -- `PreToolUse` hooks can deny tool calls before the interactive permission prompt ever fires.
+**6. Hooks** (`hooks/`, `utils/hooks/`). Các interceptor lifecycle do người dùng định nghĩa, kích hoạt tại 27 sự kiện riêng biệt trên 4 loại thực thi: lệnh shell, prompt LLM một lần, cuộc trò chuyện agent nhiều lượt, và HTTP webhook. Hook có thể chặn thực thi tool, sửa đổi đầu vào, inject thêm ngữ cảnh, hoặc ngắt toàn bộ vòng lặp query. Hệ thống quyền hạn chính nó được triển khai một phần qua hook — hook `PreToolUse` có thể từ chối lời gọi tool trước khi prompt quyền hạn tương tác kịp kích hoạt.
 
 ---
 
-## The Golden Path: From Keystroke to Output
+## Con đường Vàng: Từ Phím nhấn đến Đầu ra
 
-Trace a single request through the system. The user types "add error handling to the login function" and presses Enter.
+Truy vết một yêu cầu đơn qua hệ thống. Người dùng gõ "thêm xử lý lỗi vào hàm đăng nhập" và nhấn Enter.
 
 ```mermaid
 sequenceDiagram
-    participant U as User/REPL
-    participant Q as Query Loop
+    participant U as Người dùng/REPL
+    participant Q as Vòng lặp Query
     participant M as Model API
     participant SE as StreamingToolExecutor
-    participant T as Tool System
+    participant T as Hệ thống Tool
     participant R as Renderer
 
     U->>Q: UserMessage
-    Q->>Q: Token count check (auto-compact if needed)
-    Q->>M: callModel() streams request
-    M-->>Q: Tokens stream back
-    M-->>SE: Detects tool_use blocks
-    SE->>T: Start concurrency-safe tools early
-    T-->>SE: Results (may finish before model)
-    M-->>Q: Response complete
-    Q->>T: Execute remaining tools (serial/concurrent)
-    T->>T: Validate → Hooks → Permissions → Execute
-    T-->>Q: ToolResultMessages
-    Q->>R: Yield Messages
-    R->>U: Terminal output
-    Q->>Q: Stop check: more tool calls? Continue loop
+    Q->>Q: Kiểm tra số token (auto-compact nếu cần)
+    Q->>M: callModel() stream request
+    M-->>Q: Token stream về
+    M-->>SE: Phát hiện khối tool_use
+    SE->>T: Bắt đầu tool an toàn về concurrency sớm
+    T-->>SE: Kết quả (có thể hoàn thành trước model)
+    M-->>Q: Phản hồi hoàn thành
+    Q->>T: Thực thi các tool còn lại (tuần tự/đồng thời)
+    T->>T: Xác thực → Hooks → Quyền hạn → Thực thi
+    T-->>Q: ToolResultMessage
+    Q->>R: Yield Message
+    R->>U: Đầu ra terminal
+    Q->>Q: Kiểm tra dừng: còn lời gọi tool? Tiếp tục vòng lặp
 ```
 
-Three things to notice about this flow.
+Ba điều cần chú ý về luồng này.
 
-First, the query loop is a generator, not a callback chain. The REPL pulls messages from it via `for await`, which means backpressure is natural -- if the UI cannot keep up, the generator pauses. This is a deliberate choice over event emitters or observable streams.
+Thứ nhất, vòng lặp query là một generator, không phải chuỗi callback. REPL kéo tin nhắn từ nó qua `for await`, nghĩa là backpressure là tự nhiên — nếu UI không theo kịp, generator tạm dừng. Đây là lựa chọn có chủ ý so với event emitter hay observable stream.
 
-Second, tool execution overlaps with model streaming. The `StreamingToolExecutor` does not wait for the model to finish before starting concurrency-safe tools. A `Read` call can complete and return its results while the model is still generating the rest of its response. This is speculative execution -- if the model's final output invalidates the tool call (rare but possible), the result is discarded.
+Thứ hai, thực thi tool chồng lấp với stream từ model. `StreamingToolExecutor` không chờ model hoàn thành trước khi bắt đầu các tool an toàn về concurrency. Một lời gọi `Read` có thể hoàn thành và trả về kết quả trong khi model vẫn đang tạo ra phần còn lại của phản hồi. Đây là thực thi đầu cơ (speculative execution) — nếu đầu ra cuối cùng của model làm mất hiệu lực lời gọi tool (hiếm nhưng có thể), kết quả bị loại bỏ.
 
-Third, the entire loop is re-entrant. When the model makes tool calls, the results are appended to the message history, and the loop calls the model again with the updated context. There is no separate "tool result handling" phase -- it is all one loop. The model decides when it is done by simply not making any more tool calls.
+Thứ ba, toàn bộ vòng lặp là re-entrant. Khi model thực hiện lời gọi tool, kết quả được gắn thêm vào lịch sử tin nhắn, và vòng lặp gọi model lại với ngữ cảnh được cập nhật. Không có giai đoạn "xử lý kết quả tool" riêng biệt — tất cả là một vòng lặp. Model tự quyết định khi nào nó xong bằng cách đơn giản là không tạo thêm lời gọi tool nào nữa.
 
 ---
 
-## The Permission System
+## Hệ thống Quyền hạn
 
-Claude Code runs arbitrary shell commands on your machine. It edits your files. It can spawn sub-processes, make network requests, and modify your git history. Without a permission system, this is a security catastrophe.
+Claude Code chạy các lệnh shell tùy ý trên máy của bạn. Nó chỉnh sửa file của bạn. Nó có thể sinh subprocess, thực hiện yêu cầu mạng, và sửa đổi lịch sử git của bạn. Không có hệ thống quyền hạn, đây là thảm họa bảo mật.
 
-The system defines seven permission modes, ordered from most to least permissive:
+Hệ thống định nghĩa bảy chế độ quyền hạn, được sắp xếp từ được phép nhiều nhất đến ít nhất:
 
-| Mode | Behavior |
-|------|----------|
-| `bypassPermissions` | Everything allowed. No checks. Internal/testing only. |
-| `dontAsk` | All allowed, but still logged. No user prompts. |
-| `auto` | Transcript classifier (LLM) decides allow/deny. |
-| `acceptEdits` | File edits auto-approved; all other mutations prompt. |
-| `default` | Standard interactive mode. User approves each action. |
-| `plan` | Read-only. All mutations blocked. |
-| `bubble` | Escalate decision to parent agent (sub-agent mode). |
+| Chế độ | Hành vi |
+|--------|---------|
+| `bypassPermissions` | Mọi thứ đều được phép. Không kiểm tra. Chỉ dùng nội bộ/kiểm thử. |
+| `dontAsk` | Tất cả được phép, nhưng vẫn được ghi log. Không hỏi người dùng. |
+| `auto` | Bộ phân loại transcript (LLM) quyết định cho phép/từ chối. |
+| `acceptEdits` | Chỉnh sửa file tự động phê duyệt; tất cả các thay đổi khác yêu cầu xác nhận. |
+| `default` | Chế độ tương tác tiêu chuẩn. Người dùng phê duyệt từng hành động. |
+| `plan` | Chỉ đọc. Tất cả các thay đổi bị chặn. |
+| `bubble` | Leo thang quyết định lên agent cha (chế độ sub-agent). |
 
-When a tool call needs permission, the resolution follows a strict chain:
+Khi một lời gọi tool cần quyền hạn, việc giải quyết tuân theo một chuỗi nghiêm ngặt:
 
 ```mermaid
 flowchart TD
-    A["Tool call needs permission"] --> B{"Hook rule match?"}
-    B -->|Yes| C["Use hook decision"]
-    B -->|No| D{"tool.checkPermissions"}
-    D -->|allow/deny| E["Done"]
-    D -->|ask/passthrough| F{"Permission mode?"}
-    F -->|bypassPermissions/dontAsk| G["Allow"]
-    F -->|plan| H["Deny mutations"]
-    F -->|acceptEdits| I{"File write?"}
-    I -->|Yes| G
-    I -->|No| J["Prompt user"]
+    A["Lời gọi tool cần quyền hạn"] --> B{"Khớp quy tắc hook?"}
+    B -->|Có| C["Dùng quyết định của hook"]
+    B -->|Không| D{"tool.checkPermissions"}
+    D -->|cho phép/từ chối| E["Xong"]
+    D -->|hỏi/passthrough| F{"Chế độ quyền hạn?"}
+    F -->|bypassPermissions/dontAsk| G["Cho phép"]
+    F -->|plan| H["Từ chối thay đổi"]
+    F -->|acceptEdits| I{"Ghi file?"}
+    I -->|Có| G
+    I -->|Không| J["Hỏi người dùng"]
     F -->|default| J
-    F -->|auto| K["LLM classifier evaluates transcript"]
-    F -->|bubble| L["Escalate to parent agent"]
-    J --> M["User: allow once/session/always or deny"]
+    F -->|auto| K["Bộ phân loại LLM đánh giá transcript"]
+    F -->|bubble| L["Leo thang lên agent cha"]
+    J --> M["Người dùng: cho phép một lần/phiên/mãi mãi hoặc từ chối"]
 ```
 
-The `auto` mode deserves special attention. It runs a separate, lightweight LLM call that classifies the tool invocation against the conversation transcript. The classifier sees a compact representation of the tool input and decides whether the action is consistent with what the user asked for. This is the mode that lets Claude Code work semi-autonomously -- approving routine operations while flagging anything that looks like it deviates from the user's intent.
+Chế độ `auto` đáng được chú ý đặc biệt. Nó chạy một lời gọi LLM riêng biệt, nhẹ nhàng để phân loại lời gọi tool đối chiếu với transcript cuộc trò chuyện. Bộ phân loại thấy một biểu diễn gọn của đầu vào tool và quyết định xem hành động có nhất quán với những gì người dùng yêu cầu không. Đây là chế độ cho phép Claude Code hoạt động bán tự động — phê duyệt các thao tác thông thường trong khi đánh dấu bất cứ thứ gì trông có vẻ lệch khỏi ý định của người dùng.
 
-Sub-agents default to `bubble` mode, which means they cannot approve their own dangerous actions. Permission requests propagate up to the parent agent or ultimately to the user. This prevents a sub-agent from silently running destructive commands that the user never saw.
+Sub-agent mặc định ở chế độ `bubble`, nghĩa là chúng không thể tự phê duyệt các hành động nguy hiểm của mình. Các yêu cầu quyền hạn lan truyền lên agent cha hoặc cuối cùng đến người dùng. Điều này ngăn một sub-agent chạy các lệnh phá hủy một cách lặng lẽ mà người dùng không bao giờ thấy.
 
 ---
 
-## Multi-Provider Architecture
+## Kiến trúc Đa Provider
 
-Claude Code talks to Claude through four different infrastructure paths, all transparent to the rest of the system.
+Claude Code nói chuyện với Claude qua bốn đường cơ sở hạ tầng khác nhau, tất cả đều trong suốt với phần còn lại của hệ thống.
 
 ```mermaid
 graph LR
-    F["getAnthropicClient()"] --> D["Direct API<br/>API key or OAuth"]
+    F["getAnthropicClient()"] --> D["Direct API<br/>API key hoặc OAuth"]
     F --> B["AWS Bedrock<br/>AWS credentials + SSO"]
     F --> V["Google Vertex AI<br/>Google Auth + caching"]
     F --> A["Azure Foundry<br/>Azure credentials"]
@@ -141,74 +141,74 @@ graph LR
     B --> SDK
     V --> SDK
     A --> SDK
-    SDK --> CL["callModel() in query loop"]
+    SDK --> CL["callModel() trong vòng lặp query"]
 ```
 
-The key insight is that the Anthropic SDK provides wrapper classes for each cloud provider that present the same interface as the direct API client. The `getAnthropicClient()` factory reads environment variables and configuration to determine which provider to use, constructs the appropriate client, and returns it. From that point forward, `callModel()` and every other consumer treats it as a generic Anthropic client.
+Điểm mấu chốt là Anthropic SDK cung cấp các lớp wrapper cho từng nhà cung cấp cloud trình bày cùng một interface như direct API client. Factory `getAnthropicClient()` đọc biến môi trường và cấu hình để xác định provider nào sẽ dùng, xây dựng client phù hợp, và trả về nó. Từ điểm đó trở đi, `callModel()` và mọi consumer khác coi nó là Anthropic client chung.
 
-Provider selection is determined at startup and stored in `STATE`. The query loop never checks which provider is active. This means switching from Direct API to Bedrock is a configuration change, not a code change -- the agent loop, tool system, and permission model are entirely provider-agnostic.
+Lựa chọn provider được xác định khi khởi động và lưu trong `STATE`. Vòng lặp query không bao giờ kiểm tra provider nào đang hoạt động. Điều này có nghĩa là chuyển từ Direct API sang Bedrock là thay đổi cấu hình, không phải thay đổi code — vòng lặp agent, hệ thống tool, và mô hình quyền hạn hoàn toàn không phụ thuộc vào provider.
 
 ---
 
-## The Build System
+## Hệ thống Build
 
-Claude Code ships as both an internal Anthropic tool and a public npm package. The same codebase serves both, with compile-time feature flags controlling what gets included.
+Claude Code được phát hành vừa là công cụ nội bộ Anthropic vừa là npm package công khai. Cùng một codebase phục vụ cả hai, với các feature flag (cờ tính năng) tại compile-time kiểm soát những gì được đưa vào.
 
 ```typescript
-// Conditional imports guarded by feature flags
+// Import có điều kiện được bảo vệ bởi feature flag
 const reactiveCompact = feature('REACTIVE_COMPACT')
   ? require('./services/compact/reactiveCompact.js')
   : null
 ```
 
-The `feature()` function comes from `bun:bundle`, Bun's built-in bundler API. At build time, each feature flag resolves to a boolean literal. The bundler's dead code elimination then strips the `require()` call entirely when the flag is false -- the module is never loaded, never included in the bundle, and never shipped.
+Hàm `feature()` đến từ `bun:bundle`, API bundler tích hợp của Bun. Tại build time, mỗi feature flag giải quyết thành một boolean literal. Sau đó quá trình loại bỏ dead code của bundler loại bỏ hoàn toàn lời gọi `require()` khi flag là false — module không bao giờ được tải, không bao giờ được đưa vào bundle, và không bao giờ được phát hành.
 
-The pattern is consistent: a top-level `feature()` guard wrapping a `require()` call. The `require()` is used instead of `import` specifically because dynamic `require()` can be fully eliminated by the bundler when the guard is false, while dynamic `import()` cannot (it returns a Promise that the bundler must preserve).
+Pattern này nhất quán: một guard `feature()` ở cấp cao nhất bao quanh lời gọi `require()`. `require()` được dùng thay vì `import` chính xác vì `require()` động có thể được loại bỏ hoàn toàn bởi bundler khi guard là false, trong khi `import()` động thì không thể (nó trả về một Promise mà bundler phải giữ lại).
 
-There is an irony worth noting. The source maps published with early npm releases contained `sourcesContent` -- the full original TypeScript source, including the internal-only code paths. The feature flags successfully stripped the runtime code but left the source in the maps. This is how the Claude Code source became publicly readable.
+Có một điều trớ trêu đáng chú ý. Các source map được phát hành với các bản npm đầu tiên chứa `sourcesContent` — TypeScript gốc đầy đủ, bao gồm các code path chỉ dùng nội bộ. Các feature flag đã loại bỏ thành công code runtime nhưng để lại source trong các map. Đây là cách source Claude Code trở nên có thể đọc công khai.
 
 ---
 
-## How the Pieces Connect
+## Cách các Mảnh kết nối
 
-The six abstractions form a dependency graph:
+Sáu abstraction tạo thành một đồ thị phụ thuộc:
 
 ```mermaid
 graph TD
-    Memory -->|"loaded at session start,<br/>injected into system prompt"| QL["Query Loop"]
+    Memory -->|"được tải khi bắt đầu phiên,<br/>được inject vào system prompt"| QL["Vòng lặp Query"]
     User --> REPL --> QL
-    QL -->|tool calls| TS["Tool System"]
-    TS -->|tool results| QL
-    QL -->|spawns| Tasks
-    Tasks -->|own query loop| QL
-    Tasks -->|bubble permissions up| REPL
-    QL -->|fires| Hooks
-    Hooks -->|PreToolUse: can block| TS
-    Hooks -->|PostToolUse: can modify| TS
-    Hooks -->|Stop hooks: can end| QL
-    QL -->|reads/writes| State
-    State -->|STATE: bootstrap singleton| QL
+    QL -->|lời gọi tool| TS["Hệ thống Tool"]
+    TS -->|kết quả tool| QL
+    QL -->|sinh ra| Tasks
+    Tasks -->|vòng lặp query riêng| QL
+    Tasks -->|bubble quyền hạn lên| REPL
+    QL -->|kích hoạt| Hooks
+    Hooks -->|PreToolUse: có thể chặn| TS
+    Hooks -->|PostToolUse: có thể sửa đổi| TS
+    Hooks -->|Stop hook: có thể kết thúc| QL
+    QL -->|đọc/ghi| State
+    State -->|STATE: singleton bootstrap| QL
     State -->|AppState: reactive store| REPL
 ```
 
-Memory feeds into the query loop as part of the system prompt. The query loop drives tool execution. Tool results feed back into the query loop as messages. Tasks are recursive query loops with isolated message histories. Hooks intercept the query loop at defined points. State is read and written by everything, with the reactive store bridging to the UI.
+Memory đưa vào vòng lặp query như một phần của system prompt. Vòng lặp query điều khiển thực thi tool. Kết quả tool đưa trở lại vào vòng lặp query dưới dạng tin nhắn. Task là các vòng lặp query đệ quy với lịch sử tin nhắn bị cô lập. Hook chặn vòng lặp query tại các điểm được định nghĩa. State được đọc và ghi bởi mọi thứ, với reactive store bắc cầu đến UI.
 
-The circular dependency between the query loop and the tool system is the system's defining characteristic. The model generates tool calls. Tools execute and produce results. Results are appended to the message history. The model sees the results and decides what to do next. This cycle continues until the model stops generating tool calls or an external constraint (token budget, max turns, user abort) terminates it.
+Phụ thuộc vòng tròn giữa vòng lặp query và hệ thống tool là đặc trưng định nghĩa của hệ thống. Model tạo ra lời gọi tool. Tool thực thi và tạo ra kết quả. Kết quả được gắn thêm vào lịch sử tin nhắn. Model thấy kết quả và quyết định làm gì tiếp theo. Chu kỳ này tiếp tục cho đến khi model ngừng tạo lời gọi tool hoặc một ràng buộc bên ngoài (token budget, max turns, người dùng hủy) chấm dứt nó.
 
-Here is how they connect to the chapters that follow: the golden path from input to output is the thread that runs through the entire book. Chapter 2 traces how the system boots to the point where this path can execute. Chapter 3 explains the two-tier state architecture that the path reads and writes. Chapter 4 covers the API layer that the query loop calls. Each subsequent chapter zooms into one segment of the path you have just seen end-to-end.
+Đây là cách chúng kết nối với các chương tiếp theo: con đường vàng từ đầu vào đến đầu ra là sợi chỉ chạy xuyên suốt toàn bộ cuốn sách. Chương 2 truy vết cách hệ thống khởi động đến điểm mà con đường này có thể thực thi. Chương 3 giải thích kiến trúc state hai tầng mà con đường đọc và ghi. Chương 4 bao gồm tầng API mà vòng lặp query gọi. Mỗi chương tiếp theo zoom vào một đoạn của con đường bạn vừa thấy từ đầu đến cuối.
 
 ---
 
-## Apply This
+## Áp dụng Điều này
 
-If you are building an agentic system -- any system where an LLM decides what actions to take at runtime -- here are the patterns from Claude Code's architecture that transfer.
+Nếu bạn đang xây dựng một hệ thống agentic — bất kỳ hệ thống nào mà LLM quyết định hành động nào cần thực hiện tại runtime — đây là các pattern từ kiến trúc Claude Code có thể chuyển dùng.
 
-**The generator loop pattern.** Use an async generator as your agent loop, not callbacks or event emitters. The generator gives you natural backpressure (consumers pull at their own pace), clean cancellation (`.return()` on the generator), and a typed return value for terminal states. The problem it solves: in callback-based agent loops, it is difficult to know when the loop is "done" and why. Generators make termination a first-class part of the type system.
+**Pattern vòng lặp generator.** Dùng async generator làm vòng lặp agent của bạn, không phải callback hay event emitter. Generator cho bạn backpressure tự nhiên (consumer kéo theo tốc độ của họ), hủy bỏ sạch sẽ (`.return()` trên generator), và giá trị trả về có kiểu cho các trạng thái terminal. Vấn đề nó giải quyết: trong các vòng lặp agent dựa trên callback, khó biết khi nào vòng lặp "xong" và tại sao. Generator biến việc kết thúc thành một phần hạng nhất của hệ thống kiểu.
 
-**The self-describing tool interface.** Every tool should declare its own concurrency safety, permission requirements, and rendering behavior. Do not put this logic in a central orchestrator that "knows about" each tool. The problem it solves: a central orchestrator becomes a god object that must be updated every time a tool is added. Self-describing tools scale linearly -- adding tool N+1 requires zero changes to existing code.
+**Interface tool tự mô tả.** Mỗi tool nên khai báo sự an toàn concurrency, yêu cầu quyền hạn, và hành vi rendering của chính nó. Đừng đặt logic này trong một orchestrator trung tâm "biết về" từng tool. Vấn đề nó giải quyết: một orchestrator trung tâm trở thành god object phải được cập nhật mỗi khi thêm tool. Tool tự mô tả mở rộng tuyến tính — thêm tool N+1 không cần thay đổi code hiện có.
 
-**Separate infrastructure state from reactive state.** Not all state needs to trigger UI updates. Session configuration, cost tracking, and telemetry belong in a plain mutable object. Message history, progress indicators, and approval queues belong in a reactive store. The problem it solves: making everything reactive adds subscription overhead and complexity to state that changes once at startup and is read a thousand times. Two tiers match two access patterns.
+**Tách state cơ sở hạ tầng khỏi reactive state.** Không phải tất cả state đều cần kích hoạt cập nhật UI. Cấu hình phiên, theo dõi chi phí, và telemetry thuộc về một đối tượng đơn giản có thể thay đổi. Lịch sử tin nhắn, chỉ báo tiến trình, và hàng đợi phê duyệt thuộc về một reactive store. Vấn đề nó giải quyết: làm mọi thứ reactive thêm overhead subscription và độ phức tạp vào state thay đổi một lần khi khởi động và được đọc hàng nghìn lần. Hai tầng khớp với hai pattern truy cập.
 
-**Permission modes, not permission checks.** Define a small set of named modes (plan, default, auto, bypass) and resolve every permission decision through the mode. Do not scatter `if (isAllowed)` checks through tool implementations. The problem it solves: inconsistent permission enforcement. When every tool goes through the same mode-based resolution chain, you can reason about the system's security posture by knowing which mode is active.
+**Chế độ quyền hạn, không phải kiểm tra quyền hạn.** Định nghĩa một bộ nhỏ các chế độ được đặt tên (plan, default, auto, bypass) và giải quyết mọi quyết định quyền hạn qua chế độ đó. Đừng rải các kiểm tra `if (isAllowed)` qua các triển khai tool. Vấn đề nó giải quyết: thực thi quyền hạn không nhất quán. Khi mọi tool đi qua cùng một chuỗi giải quyết dựa trên chế độ, bạn có thể lý luận về tư thế bảo mật của hệ thống bằng cách biết chế độ nào đang hoạt động.
 
-**Recursive agent architecture via tasks.** Sub-agents should be new instances of the same agent loop with their own message history, not special-cased code paths. Permission escalation flows upward via `bubble` mode. The problem it solves: sub-agent logic that diverges from the main agent loop, leading to subtle differences in behavior and error handling. If the sub-agent is the same loop, it inherits all the same guarantees.
+**Kiến trúc agent đệ quy qua task.** Sub-agent nên là các instance mới của cùng một vòng lặp agent với lịch sử tin nhắn riêng, không phải các code path đặc biệt. Leo thang quyền hạn chảy lên trên qua chế độ `bubble`. Vấn đề nó giải quyết: logic sub-agent phân kỳ khỏi vòng lặp agent chính, dẫn đến các khác biệt tinh tế trong hành vi và xử lý lỗi. Nếu sub-agent là cùng một vòng lặp, nó kế thừa tất cả các đảm bảo giống nhau.

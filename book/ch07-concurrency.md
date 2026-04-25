@@ -1,36 +1,36 @@
-# Chapter 7: Concurrent Tool Execution
+# Chương 7: Thực Thi Tool Song Song (Concurrent Tool Execution)
 
-## The Cost of Waiting
+## Chi Phí Của Việc Chờ Đợi
 
-Chapter 6 traced the lifecycle of a single tool call -- from the raw `tool_use` block in the API response through input validation, permission checks, execution, and result formatting. That pipeline handles one tool. But the model rarely requests just one.
+Chương 6 đã truy vết vòng đời của một lần gọi tool -- từ khối `tool_use` thô trong phản hồi API qua việc xác thực đầu vào, kiểm tra quyền, thực thi, và định dạng kết quả. Pipeline đó xử lý một tool. Nhưng model hiếm khi chỉ yêu cầu một tool.
 
-A typical Claude Code interaction involves three to five tool calls per turn. "Read these two files, grep for this pattern, then edit this function." The model emits all of those in a single response. If each tool takes 200 milliseconds, running them sequentially costs a full second. If the Read and Grep calls are independent -- and they are -- running them in parallel cuts that to 200 milliseconds. Five-to-one improvement, free.
+Một tương tác Claude Code điển hình liên quan đến ba đến năm lần gọi tool mỗi lượt. "Đọc hai file này, grep tìm pattern này, rồi sửa hàm này." Model phát ra tất cả những lệnh đó trong một phản hồi duy nhất. Nếu mỗi tool mất 200 millisecond, chạy tuần tự sẽ tốn đúng một giây. Nếu các lệnh Read và Grep là độc lập -- và chúng đúng là vậy -- chạy song song sẽ giảm xuống còn 200 millisecond. Cải thiện gấp năm lần, miễn phí.
 
-But not all tools are independent. An Edit that modifies `config.ts` cannot run concurrently with another Edit that modifies `config.ts`. A Bash command that creates a directory must complete before a Bash command that writes a file into that directory. Concurrency is not a global property of a tool. It is a property of a specific tool invocation with specific inputs.
+Nhưng không phải tất cả các tool đều độc lập. Một lệnh Edit sửa `config.ts` không thể chạy đồng thời (concurrently) với một lệnh Edit khác cũng sửa `config.ts`. Một lệnh Bash tạo thư mục phải hoàn thành trước khi một lệnh Bash ghi file vào thư mục đó. Tính đồng thời (concurrency) không phải là thuộc tính toàn cục của một tool. Đó là thuộc tính của một lần gọi tool cụ thể với các đầu vào cụ thể.
 
-This is the insight that drives the entire concurrency system: **safety is per-call, not per-tool-type**. `Bash("ls -la")` is safe to parallelize. `Bash("rm -rf build/")` is not. The same tool, different inputs, different concurrency classification. The system must inspect the input before deciding.
+Đây là nhận thức dẫn dắt toàn bộ hệ thống đồng thời: **tính an toàn là theo từng lần gọi, không phải theo loại tool**. `Bash("ls -la")` an toàn để song song hóa. `Bash("rm -rf build/")` thì không. Cùng một tool, đầu vào khác nhau, phân loại đồng thời khác nhau. Hệ thống phải kiểm tra đầu vào trước khi quyết định.
 
-Claude Code implements two layers of concurrency optimization. The first is **batch orchestration**: after the model's response is fully received, partition the tool calls into concurrent and serial groups, then execute each group appropriately. The second is **speculative execution**: start running tools *while the model is still streaming its response*, harvesting results before the response is even complete. Together, these two mechanisms eliminate most of the wall-clock time that would otherwise be spent waiting.
+Claude Code triển khai hai lớp tối ưu hóa đồng thời. Lớp đầu tiên là **điều phối theo lô (batch orchestration)**: sau khi phản hồi của model được nhận đầy đủ, phân chia các lần gọi tool thành các nhóm đồng thời và tuần tự, rồi thực thi từng nhóm một cách phù hợp. Lớp thứ hai là **thực thi đầu cơ (speculative execution)**: bắt đầu chạy các tool *trong khi model vẫn đang stream phản hồi của nó*, thu hoạch kết quả trước khi phản hồi hoàn tất. Cùng nhau, hai cơ chế này loại bỏ phần lớn thời gian thực tế mà nếu không sẽ phải chờ đợi.
 
 ---
 
-## The Partition Algorithm
+## Thuật Toán Phân Vùng (Partition Algorithm)
 
-The entry point is `partitionToolCalls()` in `toolOrchestration.ts`. It takes an ordered array of `ToolUseBlock` messages and produces an array of batches, where each batch is either "all concurrent-safe" or "a single serial tool."
+Điểm vào là `partitionToolCalls()` trong `toolOrchestration.ts`. Nó nhận một mảng có thứ tự của các thông điệp `ToolUseBlock` và tạo ra một mảng các lô (batch), trong đó mỗi lô là "tất cả đều an toàn để đồng thời" hoặc "một tool tuần tự duy nhất."
 
 ```typescript
-// Pseudocode — illustrates the partition algorithm
+// Pseudocode — minh họa thuật toán phân vùng
 type Group = { parallel: boolean; calls: ToolCall[] }
 
 function groupBySafety(calls: ToolCall[], registry: ToolRegistry): Group[] {
   return calls.reduce((groups, call) => {
     const def = registry.lookup(call.name)
     const input = def?.schema.safeParse(call.input)
-    // Fail-closed: parse failure or exception → serial
+    // Fail-closed: lỗi parse hoặc exception → tuần tự
     const safe = input?.success
       ? tryCatch(() => def.isParallelSafe(input.data), false)
       : false
-    // Merge consecutive safe calls into one group
+    // Gộp các lần gọi an toàn liên tiếp vào một nhóm
     if (safe && groups.at(-1)?.parallel) {
       groups.at(-1)!.calls.push(call)
     } else {
@@ -41,44 +41,44 @@ function groupBySafety(calls: ToolCall[], registry: ToolRegistry): Group[] {
 }
 ```
 
-The algorithm walks the array left to right. For each tool call:
+Thuật toán duyệt mảng từ trái sang phải. Với mỗi lần gọi tool:
 
-1. **Look up the tool definition** by name.
-2. **Parse the input** with the tool's Zod schema via `safeParse()`. If parsing fails, the tool is conservatively classified as not concurrency-safe.
-3. **Call `isConcurrencySafe(parsedInput)`** on the tool definition. This is where per-input classification happens. The Bash tool parses the command string, checks if every subcommand is read-only (`ls`, `grep`, `cat`, `git status`), and returns `true` only if the entire compound command is a pure read. The Read tool always returns `true`. The Edit tool always returns `false`. The call is wrapped in try-catch -- if `isConcurrencySafe` throws (say, the Bash command string can't be parsed by the shell-quote library), the tool defaults to serial.
-4. **Merge or create a batch.** If the current tool is concurrency-safe AND the most recent batch is also concurrency-safe, append to that batch. Otherwise, start a new batch.
+1. **Tra cứu định nghĩa tool** theo tên.
+2. **Parse đầu vào** với Zod schema của tool qua `safeParse()`. Nếu parse thất bại, tool được phân loại bảo thủ là không an toàn để đồng thời.
+3. **Gọi `isConcurrencySafe(parsedInput)`** trên định nghĩa tool. Đây là nơi phân loại theo từng đầu vào xảy ra. Tool Bash phân tích chuỗi lệnh, kiểm tra xem mọi lệnh con có chỉ đọc (`ls`, `grep`, `cat`, `git status`) không, và trả về `true` chỉ khi toàn bộ lệnh ghép là đọc thuần túy. Tool Read luôn trả về `true`. Tool Edit luôn trả về `false`. Lần gọi được bọc trong try-catch -- nếu `isConcurrencySafe` ném lỗi (ví dụ chuỗi lệnh Bash không thể được parse bởi thư viện shell-quote), tool mặc định về tuần tự.
+4. **Gộp hoặc tạo lô mới.** Nếu tool hiện tại an toàn để đồng thời VÀ lô gần nhất cũng an toàn để đồng thời, thêm vào lô đó. Ngược lại, tạo lô mới.
 
-The result is a sequence of batches that alternates between concurrent groups and individual serial entries. Walk through a concrete example:
+Kết quả là một chuỗi lô xen kẽ giữa các nhóm đồng thời và các mục tuần tự đơn lẻ. Hãy xem qua một ví dụ cụ thể:
 
 ```
-Model requests: [Read, Read, Grep, Edit, Read]
+Model yêu cầu: [Read, Read, Grep, Edit, Read]
 
-Step 1: Read  → concurrent-safe → new batch {safe, [Read]}
-Step 2: Read  → concurrent-safe → append   {safe, [Read, Read]}
-Step 3: Grep  → concurrent-safe → append   {safe, [Read, Read, Grep]}
-Step 4: Edit  → NOT safe        → new batch {serial, [Edit]}
-Step 5: Read  → concurrent-safe → new batch {safe, [Read]}
+Bước 1: Read  → an toàn đồng thời → lô mới {safe, [Read]}
+Bước 2: Read  → an toàn đồng thời → thêm vào {safe, [Read, Read]}
+Bước 3: Grep  → an toàn đồng thời → thêm vào {safe, [Read, Read, Grep]}
+Bước 4: Edit  → KHÔNG an toàn    → lô mới {serial, [Edit]}
+Bước 5: Read  → an toàn đồng thời → lô mới {safe, [Read]}
 
-Result: 3 batches
-  Batch 1: [Read, Read, Grep]  — run concurrently
-  Batch 2: [Edit]              — run alone
-  Batch 3: [Read]              — run concurrently (just one tool)
+Kết quả: 3 lô
+  Lô 1: [Read, Read, Grep]  — chạy đồng thời
+  Lô 2: [Edit]              — chạy riêng lẻ
+  Lô 3: [Read]              — chạy đồng thời (chỉ một tool)
 ```
 
-The partitioning is greedy and order-preserving. Consecutive safe tools accumulate into a single batch. Any unsafe tool breaks the run and starts a new batch. This means the order in which the model emits tool calls matters -- if it interleaves a Write between two Reads, you get three batches instead of two. In practice, models tend to cluster their reads together, which is the common case the algorithm is optimized for.
+Việc phân vùng là tham lam (greedy) và bảo toàn thứ tự. Các tool an toàn liên tiếp tích lũy vào một lô duy nhất. Bất kỳ tool không an toàn nào đều phá vỡ chuỗi và bắt đầu lô mới. Điều này có nghĩa là thứ tự model phát ra các lần gọi tool rất quan trọng -- nếu nó xen một Write giữa hai Read, bạn nhận được ba lô thay vì hai. Trong thực tế, các model có xu hướng gom các lần đọc lại với nhau, đây là trường hợp phổ biến mà thuật toán được tối ưu hóa cho.
 
 ---
 
-## Batch Execution
+## Thực Thi Theo Lô (Batch Execution)
 
-The `runTools()` generator iterates through the partitioned batches and dispatches each one to the appropriate executor.
+Generator `runTools()` lặp qua các lô đã phân vùng và phân phối từng lô đến bộ thực thi phù hợp.
 
-### Concurrent Batches
+### Các Lô Đồng Thời
 
-For a concurrent batch, `runToolsConcurrently()` fires all tools in parallel using an `all()` utility that caps active generators at the concurrency limit:
+Với một lô đồng thời, `runToolsConcurrently()` kích hoạt tất cả các tool song song bằng tiện ích `all()` giới hạn số generator hoạt động đồng thời tại giới hạn đồng thời:
 
 ```typescript
-// Pseudocode — illustrates the concurrent dispatch pattern
+// Pseudocode — minh họa pattern phân phối đồng thời
 async function* dispatchParallel(calls, context) {
   yield* boundedAll(
     calls.map(async function* (call) {
@@ -86,16 +86,16 @@ async function* dispatchParallel(calls, context) {
       yield* executeSingle(call, context)
       context.markComplete(call.id)
     }),
-    MAX_CONCURRENCY,  // Default: 10
+    MAX_CONCURRENCY,  // Mặc định: 10
   )
 }
 ```
 
-The concurrency limit defaults to 10, configurable via `CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY`. Ten is generous -- you rarely see more than five or six tool calls in a single model response. The limit exists as a safety valve for pathological cases, not as a typical constraint.
+Giới hạn đồng thời mặc định là 10, có thể cấu hình qua `CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY`. Mười là rộng rãi -- bạn hiếm khi thấy hơn năm hoặc sáu lần gọi tool trong một phản hồi model duy nhất. Giới hạn tồn tại như một van an toàn cho các trường hợp bất thường, không phải như một ràng buộc thông thường.
 
-The `all()` utility is a generator-aware variant of `Promise.all` with bounded concurrency. It starts up to N generators simultaneously, yields results from whichever completes first, and starts the next queued generator as each one finishes. The mechanics are similar to a semaphore-guarded task pool, but adapted for async generators that yield intermediate results.
+Tiện ích `all()` là một biến thể có nhận thức về generator của `Promise.all` với đồng thời có giới hạn. Nó khởi động tối đa N generator đồng thời, yield kết quả từ bất kỳ generator nào hoàn thành trước, và khởi động generator tiếp theo trong hàng đợi khi mỗi generator hoàn thành. Cơ chế tương tự như một pool tác vụ được bảo vệ bởi semaphore, nhưng được điều chỉnh cho các async generator yield kết quả trung gian.
 
-**Context modifier queuing** is the subtle part. Some tools produce *context modifiers* -- functions that transform the `ToolUseContext` for subsequent tools. When tools run concurrently, you cannot apply these modifiers immediately because other tools in the same batch are reading the same context. Instead, modifiers are collected in a map keyed by tool use ID:
+**Xếp hàng bộ sửa đổi context (context modifier queuing)** là phần tinh tế. Một số tool tạo ra các *context modifier* -- các hàm biến đổi `ToolUseContext` cho các tool tiếp theo. Khi các tool chạy đồng thời, bạn không thể áp dụng các modifier này ngay lập tức vì các tool khác trong cùng lô đang đọc cùng context. Thay vào đó, các modifier được thu thập trong một map có khóa là tool use ID:
 
 ```typescript
 const queuedContextModifiers: Record<
@@ -104,7 +104,7 @@ const queuedContextModifiers: Record<
 > = {}
 ```
 
-After the entire concurrent batch finishes, the modifiers are applied in tool-order (not completion-order), preserving deterministic context evolution:
+Sau khi toàn bộ lô đồng thời hoàn thành, các modifier được áp dụng theo thứ tự tool (không phải thứ tự hoàn thành), bảo toàn sự tiến hóa context xác định:
 
 ```typescript
 for (const block of blocks) {
@@ -116,11 +116,11 @@ for (const block of blocks) {
 }
 ```
 
-In practice, none of the current concurrency-safe tools produce context modifiers -- the comment in the codebase acknowledges this explicitly. But the infrastructure exists because tools can be added by MCP servers, and a custom read-only MCP tool might legitimately want to modify context (updating a "files seen" set, for instance).
+Trong thực tế, không có tool nào an toàn để đồng thời hiện tại tạo ra context modifier -- comment trong codebase thừa nhận điều này rõ ràng. Nhưng cơ sở hạ tầng tồn tại vì các tool có thể được thêm bởi MCP server, và một MCP tool chỉ đọc tùy chỉnh có thể hợp lệ muốn sửa đổi context (ví dụ cập nhật một tập hợp "files đã thấy").
 
-### Serial Batches
+### Các Lô Tuần Tự
 
-Serial execution is straightforward. Each tool runs, its context modifiers are applied immediately, and the next tool sees the updated context:
+Thực thi tuần tự rất đơn giản. Mỗi tool chạy, các context modifier của nó được áp dụng ngay lập tức, và tool tiếp theo thấy context đã cập nhật:
 
 ```typescript
 for (const toolUse of toolUseMessages) {
@@ -133,114 +133,114 @@ for (const toolUse of toolUseMessages) {
 }
 ```
 
-This is the critical difference. Serial tools can change the world for subsequent tools. An Edit modifies a file; the next Read sees the modified version. A Bash command creates a directory; the next Bash command writes into it. Context modifiers are the formalization of this dependency: they let a tool say "the execution environment has changed, here's how."
+Đây là sự khác biệt quan trọng. Các tool tuần tự có thể thay đổi thế giới cho các tool tiếp theo. Một lệnh Edit sửa đổi file; lệnh Read tiếp theo thấy phiên bản đã sửa đổi. Một lệnh Bash tạo thư mục; lệnh Bash tiếp theo ghi vào đó. Context modifier là sự hình thức hóa của sự phụ thuộc này: chúng cho phép một tool nói "môi trường thực thi đã thay đổi, đây là cách thay đổi."
 
 ---
 
-## The Streaming Tool Executor
+## Bộ Thực Thi Tool Streaming (Streaming Tool Executor)
 
-Batch orchestration eliminates unnecessary serialization *after* the model's response arrives. But there is a bigger opportunity: the model's response takes time to stream. A typical multi-tool response might take 2-3 seconds to fully arrive. The first tool call is parseable after 500 milliseconds. Why wait for the remaining 2 seconds?
+Điều phối theo lô loại bỏ việc tuần tự hóa không cần thiết *sau khi* phản hồi của model đến. Nhưng có một cơ hội lớn hơn: phản hồi của model mất thời gian để stream. Một phản hồi đa tool điển hình có thể mất 2-3 giây để đến đầy đủ. Lần gọi tool đầu tiên có thể parse được sau 500 millisecond. Tại sao phải đợi 2 giây còn lại?
 
-The `StreamingToolExecutor` class implements speculative execution. As the model streams its response, each `tool_use` block is handed to the executor the moment it is fully parsed. The executor starts running it immediately -- while the model is still generating the next tool call. By the time the response finishes streaming, several tools may have already completed.
+Lớp `StreamingToolExecutor` triển khai thực thi đầu cơ. Khi model stream phản hồi của nó, mỗi khối `tool_use` được chuyển đến bộ thực thi ngay khi nó được parse hoàn chỉnh. Bộ thực thi bắt đầu chạy ngay lập tức -- trong khi model vẫn đang tạo ra lần gọi tool tiếp theo. Khi phản hồi hoàn tất stream, một số tool có thể đã hoàn thành.
 
 ```mermaid
 gantt
-    title Sequential vs Streaming Tool Execution
+    title Thực Thi Tool Tuần Tự vs Stream
     dateFormat X
     axisFormat %Ls
 
-    section Sequential
-    Model streams response     :a1, 0, 2500
+    section Tuần Tự
+    Model stream phản hồi     :a1, 0, 2500
     Tool 1 (0.2s)              :a2, after a1, 200
     Tool 2 (0.3s)              :a3, after a2, 300
     Tool 3 (0.1s)              :a4, after a3, 100
 
     section Streaming Executor
-    Model streams response     :b1, 0, 2500
-    Tool 1 starts at 0.5s      :b2, 500, 700
-    Tool 2 starts at 1.2s      :b3, 1200, 1500
-    Tool 3 drain after stream  :b4, 2500, 2600
+    Model stream phản hồi     :b1, 0, 2500
+    Tool 1 bắt đầu lúc 0.5s   :b2, 500, 700
+    Tool 2 bắt đầu lúc 1.2s   :b3, 1200, 1500
+    Tool 3 drain sau stream    :b4, 2500, 2600
 ```
 
-Sequential total: 3.1s. Streaming total: 2.6s -- tools 1 and 2 completed during streaming, saving 16% of wall-clock time.
+Tổng tuần tự: 3.1s. Tổng streaming: 2.6s -- tool 1 và 2 hoàn thành trong quá trình streaming, tiết kiệm 16% thời gian thực tế.
 
-The savings compound. When the model requests five read-only tools and the response takes 3 seconds to stream, all five tools can start and finish during that 3 seconds. The post-stream drain phase has nothing left to do. The user sees results almost immediately after the last character of the model's response appears.
+Tiết kiệm tích lũy theo cấp số nhân. Khi model yêu cầu năm tool chỉ đọc và phản hồi mất 3 giây để stream, tất cả năm tool có thể bắt đầu và hoàn thành trong 3 giây đó. Giai đoạn drain sau stream không còn gì để làm. Người dùng thấy kết quả gần như ngay lập tức sau ký tự cuối cùng của phản hồi model xuất hiện.
 
-### Tool Lifecycle
+### Vòng Đời Tool
 
-Each tool tracked by the executor progresses through four states:
+Mỗi tool được theo dõi bởi bộ thực thi tiến qua bốn trạng thái:
 
 ```mermaid
 stateDiagram-v2
-    queued --> executing: concurrency check passes
-    executing --> completed: call() finishes
-    completed --> yielded: results emitted in order
+    queued --> executing: kiểm tra đồng thời thành công
+    executing --> completed: call() kết thúc
+    completed --> yielded: kết quả được phát ra theo thứ tự
 ```
 
-- **queued**: The `tool_use` block has been parsed and registered. Waiting for concurrency conditions to allow execution.
-- **executing**: The tool's `call()` function is running. Results accumulate in a buffer.
-- **completed**: Execution finished. Results are ready to be yielded to the conversation.
-- **yielded**: Results have been emitted. Terminal state.
+- **queued**: Khối `tool_use` đã được parse và đăng ký. Đang chờ điều kiện đồng thời cho phép thực thi.
+- **executing**: Hàm `call()` của tool đang chạy. Kết quả tích lũy trong buffer.
+- **completed**: Thực thi hoàn thành. Kết quả sẵn sàng để yield cho cuộc hội thoại.
+- **yielded**: Kết quả đã được phát ra. Trạng thái cuối.
 
-### addTool(): Queuing During the Stream
+### addTool(): Xếp Hàng Trong Khi Stream
 
 ```typescript
 addTool(block: ToolUseBlock, assistantMessage: AssistantMessage): void
 ```
 
-Called by the streaming response parser each time a complete `tool_use` block arrives. The method:
+Được gọi bởi parser phản hồi streaming mỗi khi một khối `tool_use` hoàn chỉnh đến. Phương thức này:
 
-1. Looks up the tool definition. If not found, immediately creates a `completed` entry with an error message -- no point in queuing a tool that does not exist.
-2. Parses the input and determines `isConcurrencySafe` using the same logic as `partitionToolCalls()`.
-3. Pushes a `TrackedTool` with status `'queued'`.
-4. Calls `processQueue()` -- which may start the tool immediately.
+1. Tra cứu định nghĩa tool. Nếu không tìm thấy, ngay lập tức tạo một mục `completed` với thông báo lỗi -- không có ý nghĩa gì khi xếp hàng một tool không tồn tại.
+2. Parse đầu vào và xác định `isConcurrencySafe` bằng cùng logic như `partitionToolCalls()`.
+3. Đẩy một `TrackedTool` với trạng thái `'queued'`.
+4. Gọi `processQueue()` -- có thể bắt đầu tool ngay lập tức.
 
-The call to `processQueue()` is fire-and-forget (`void this.processQueue()`). The executor does not await it. This is intentional: `addTool()` is called from the streaming parser's event handler, and blocking there would stall response parsing. The tool starts executing in the background while the parser continues consuming the stream.
+Lần gọi `processQueue()` là fire-and-forget (`void this.processQueue()`). Bộ thực thi không await nó. Điều này có chủ đích: `addTool()` được gọi từ event handler của parser streaming, và việc block ở đó sẽ làm đình trệ việc parse phản hồi. Tool bắt đầu thực thi trong background trong khi parser tiếp tục tiêu thụ stream.
 
-### processQueue(): The Admission Check
+### processQueue(): Kiểm Tra Chấp Nhận
 
-The admission check is a single predicate:
+Kiểm tra chấp nhận là một predicate đơn:
 
 ```typescript
-// Pseudocode — illustrates the mutual exclusion rule
+// Pseudocode — minh họa quy tắc loại trừ lẫn nhau
 canRun = noToolsRunning || (newToolIsSafe && allRunningAreSafe)
 ```
 
-A tool can start executing if and only if:
-- **No tools are currently executing** (the queue is empty), OR
-- **Both the new tool and all currently executing tools are concurrency-safe.**
+Một tool có thể bắt đầu thực thi khi và chỉ khi:
+- **Không có tool nào đang thực thi** (hàng đợi trống), HOẶC
+- **Cả tool mới và tất cả các tool đang thực thi đều an toàn để đồng thời.**
 
-This is a mutual exclusion contract. A non-concurrent tool requires exclusive access -- nothing else can be running. Concurrent tools can share the runway with other concurrent tools, but a single non-concurrent tool in the executing set blocks everyone.
+Đây là hợp đồng loại trừ lẫn nhau (mutual exclusion). Một tool không đồng thời yêu cầu quyền truy cập độc quyền -- không có gì khác có thể đang chạy. Các tool đồng thời có thể chia sẻ đường băng với các tool đồng thời khác, nhưng một tool không đồng thời duy nhất trong tập đang thực thi sẽ chặn tất cả.
 
-The `processQueue()` method iterates through all tools in order. For each queued tool, it checks `canExecuteTool()`. If the tool can run, it starts. If a non-concurrent tool cannot run yet, the loop *breaks* -- it stops checking subsequent tools entirely, because non-concurrent tools must maintain ordering. If a concurrent tool cannot run (blocked by an executing non-concurrent tool), the loop *continues* -- but in practice this rarely helps, because concurrent tools after a non-concurrent blocker are typically dependent on its results anyway.
+Phương thức `processQueue()` lặp qua tất cả các tool theo thứ tự. Với mỗi tool đang xếp hàng, nó kiểm tra `canExecuteTool()`. Nếu tool có thể chạy, nó bắt đầu. Nếu một tool không đồng thời chưa thể chạy, vòng lặp *break* -- nó dừng kiểm tra các tool tiếp theo hoàn toàn, vì các tool không đồng thời phải duy trì thứ tự. Nếu một tool đồng thời không thể chạy (bị chặn bởi một tool không đồng thời đang thực thi), vòng lặp *continue* -- nhưng trong thực tế điều này hiếm khi hữu ích, vì các tool đồng thời sau một tool chặn không đồng thời thường phụ thuộc vào kết quả của nó anyway.
 
-### executeTool(): The Core Execution Loop
+### executeTool(): Vòng Lặp Thực Thi Cốt Lõi
 
-This method is where the real complexity lives. It manages abort controllers, error cascades, progress reporting, and context modifiers.
+Phương thức này là nơi độ phức tạp thực sự tồn tại. Nó quản lý các abort controller, cascading lỗi, báo cáo tiến trình, và context modifier.
 
-**Child abort controllers.** Each tool gets its own `AbortController` that is a child of a shared sibling-level controller.
+**Các child abort controller.** Mỗi tool nhận `AbortController` riêng là con của một sibling-level controller dùng chung.
 
-The hierarchy is three levels deep: the query-level controller (owned by the REPL, fires on user Ctrl+C) parents the sibling controller (owned by the streaming executor, fires on Bash errors) which parents each tool's individual controller. Aborting the sibling controller kills all running tools. Aborting a tool's individual controller kills only that tool -- but it also bubbles up to the query controller if the abort reason is not a sibling error. This bubble-up prevents the system from silently discarding the executor when, for example, a permission denial should end the entire turn.
+Hệ thống phân cấp có ba cấp độ sâu: query-level controller (thuộc REPL, kích hoạt khi người dùng Ctrl+C) là cha của sibling controller (thuộc streaming executor, kích hoạt khi có lỗi Bash) là cha của mỗi individual controller của tool. Hủy sibling controller giết tất cả các tool đang chạy. Hủy individual controller của tool chỉ giết tool đó -- nhưng nó cũng bubble up lên query controller nếu lý do hủy không phải là lỗi sibling. Bubble-up này ngăn hệ thống âm thầm bỏ qua bộ thực thi khi, ví dụ, một từ chối quyền phải kết thúc toàn bộ lượt.
 
-This bubble-up is essential for permission denial. When a user rejects a tool in the permission dialog, the tool's abort controller fires. That signal must reach the query loop so it can end the turn. Without it, the query loop would continue as if nothing happened, sending a stale rejection message to the model.
+Bubble-up này rất cần thiết cho việc từ chối quyền. Khi người dùng từ chối một tool trong hộp thoại quyền, abort controller của tool kích hoạt. Tín hiệu đó phải đến query loop để nó có thể kết thúc lượt. Không có nó, query loop sẽ tiếp tục như thể không có gì xảy ra, gửi thông báo từ chối cũ cho model.
 
-**The sibling error cascade.** When a tool produces an error result, the executor checks whether to cancel sibling tools. The rule: **only Bash errors cascade.** When a shell command errors, the executor records the failure, captures a description of the errored tool, and aborts the sibling controller -- which cancels all other running tools in the batch.
+**Cascade lỗi sibling.** Khi một tool tạo ra kết quả lỗi, bộ thực thi kiểm tra xem có nên hủy các sibling tool không. Quy tắc: **chỉ lỗi Bash mới cascade.** Khi một lệnh shell lỗi, bộ thực thi ghi lại lỗi, chụp mô tả về tool bị lỗi, và hủy sibling controller -- điều này hủy tất cả các tool đang chạy khác trong lô.
 
-The rationale is pragmatic. Bash commands often form implicit dependency chains: `mkdir build && cp src/* build/ && tar -czf dist.tar.gz build/`. If `mkdir` fails, running `cp` and `tar` is pointless. Canceling siblings immediately saves time and avoids confusing error messages.
+Lý do là thực dụng. Các lệnh Bash thường tạo thành chuỗi phụ thuộc ngầm: `mkdir build && cp src/* build/ && tar -czf dist.tar.gz build/`. Nếu `mkdir` thất bại, chạy `cp` và `tar` là vô nghĩa. Hủy sibling ngay lập tức tiết kiệm thời gian và tránh các thông báo lỗi gây nhầm lẫn.
 
-Read and Grep errors, by contrast, are independent. If one file read fails because the file was deleted, that has no bearing on a concurrent grep searching a different directory. Canceling the grep would waste work for no reason.
+Lỗi Read và Grep, ngược lại, là độc lập. Nếu một lần đọc file thất bại vì file bị xóa, điều đó không ảnh hưởng đến một grep đồng thời đang tìm kiếm trong thư mục khác. Hủy grep sẽ lãng phí công việc vô lý.
 
-The error cascade produces synthetic error messages for sibling tools:
+Cascade lỗi tạo ra các thông báo lỗi tổng hợp cho các sibling tool:
 
 ```
 Cancelled: parallel tool call Bash(mkdir build) errored
 ```
 
-The description includes the first 40 characters of the errored tool's command or file path, giving the model enough context to understand what went wrong.
+Mô tả bao gồm 40 ký tự đầu tiên của lệnh hoặc đường dẫn file bị lỗi, cung cấp đủ context để model hiểu điều gì đã xảy ra.
 
-**Progress messages** are handled separately from results. While results are buffered and yielded in order, progress messages (status updates like "Reading file..." or "Searching...") go to a `pendingProgress` array and are yielded immediately via `getCompletedResults()`. A resolve callback wakes up the `getRemainingResults()` loop when new progress arrives, preventing the UI from appearing frozen during long-running tools.
+**Các thông báo tiến trình (progress messages)** được xử lý riêng biệt với kết quả. Trong khi kết quả được buffer và yield theo thứ tự, các thông báo tiến trình (cập nhật trạng thái như "Đang đọc file..." hoặc "Đang tìm kiếm...") đi vào một mảng `pendingProgress` và được yield ngay lập tức qua `getCompletedResults()`. Một resolve callback đánh thức vòng lặp `getRemainingResults()` khi có tiến trình mới đến, ngăn UI xuất hiện bị đóng băng trong quá trình các tool chạy lâu.
 
-**Queue re-processing.** After each tool completes, `processQueue()` is called again:
+**Tái xử lý hàng đợi.** Sau mỗi lần tool hoàn thành, `processQueue()` được gọi lại:
 
 ```typescript
 void promise.finally(() => {
@@ -248,27 +248,27 @@ void promise.finally(() => {
 })
 ```
 
-This is how serial tools that were blocked by a concurrent batch get started. When the last concurrent tool finishes, the subsequent non-concurrent tool's `canExecuteTool()` check passes, and it begins executing.
+Đây là cách các tool tuần tự bị chặn bởi một lô đồng thời được bắt đầu. Khi tool đồng thời cuối cùng hoàn thành, kiểm tra `canExecuteTool()` của tool không đồng thời tiếp theo thành công và nó bắt đầu thực thi.
 
-### Result Harvesting
+### Thu Hoạch Kết Quả (Result Harvesting)
 
-The streaming executor exposes two harvesting methods, designed for two different phases of the response lifecycle.
+Streaming executor hiển thị hai phương thức thu hoạch, được thiết kế cho hai giai đoạn khác nhau của vòng đời phản hồi.
 
-**`getCompletedResults()` -- mid-stream harvesting.** This is a synchronous generator called between chunks of the streaming API response. It walks the tools array in order and yields results for any tools that have completed:
+**`getCompletedResults()` -- thu hoạch giữa stream.** Đây là synchronous generator được gọi giữa các chunk của phản hồi API streaming. Nó duyệt mảng tool theo thứ tự và yield kết quả cho bất kỳ tool nào đã hoàn thành:
 
-`getCompletedResults()` is a synchronous generator that walks the tools array in submission order. For each tool, it first drains any pending progress messages. If the tool is completed, it yields the results and marks it as yielded. The critical rule: if a non-concurrent tool is still executing, the walk **breaks** -- nothing after it can be yielded, even if subsequent tools have already completed. Results after a serial tool might depend on its context modifications, so they must wait. For concurrent tools, this restriction does not apply; the loop skips executing concurrent tools and continues checking subsequent entries.
+`getCompletedResults()` là synchronous generator duyệt mảng tool theo thứ tự nộp. Với mỗi tool, nó trước tiên drain các thông báo tiến trình đang chờ. Nếu tool đã hoàn thành, nó yield kết quả và đánh dấu là đã yield. Quy tắc quan trọng: nếu một tool không đồng thời vẫn đang thực thi, quá trình duyệt **break** -- không có gì sau nó có thể được yield, ngay cả khi các tool tiếp theo đã hoàn thành. Kết quả sau một tool tuần tự có thể phụ thuộc vào các sửa đổi context của nó, vì vậy chúng phải đợi. Với các tool đồng thời, hạn chế này không áp dụng; vòng lặp bỏ qua các tool đồng thời đang thực thi và tiếp tục kiểm tra các mục tiếp theo.
 
-This break is the order-preservation mechanism. If a non-concurrent tool is still executing, nothing after it can be yielded -- even if subsequent tools have already completed. Results after a serial tool might depend on its context modifications, so they must wait. For concurrent tools, this restriction does not apply; the loop skips executing concurrent tools and continues checking subsequent entries.
+Break này là cơ chế bảo toàn thứ tự. Nếu một tool không đồng thời vẫn đang thực thi, không có gì sau nó có thể được yield -- ngay cả khi các tool tiếp theo đã hoàn thành. Kết quả sau một tool tuần tự có thể phụ thuộc vào các sửa đổi context của nó, vì vậy chúng phải đợi. Với các tool đồng thời, hạn chế này không áp dụng; vòng lặp bỏ qua các tool đồng thời đang thực thi và tiếp tục kiểm tra các mục tiếp theo.
 
-**`getRemainingResults()` -- post-stream drain.** Called after the model's response is fully received. This async generator loops until every tool is yielded:
+**`getRemainingResults()` -- drain sau stream.** Được gọi sau khi phản hồi của model được nhận đầy đủ. Async generator này lặp cho đến khi mọi tool được yield:
 
-`getRemainingResults()` is the post-stream drain. It loops until every tool is yielded. On each iteration, it processes the queue (starting any newly-unblocked tools), yields any completed results via `getCompletedResults()`, and then -- if tools are still executing but nothing new has completed -- uses `Promise.race` to idle-wait on whichever finishes first: any executing tool's promise, or a progress-available signal. This avoids busy-polling while still waking up the moment something happens. When no tools have completed and nothing new can start, the executor waits for any executing tool to finish (or for progress to arrive). This avoids busy-polling while still waking up the moment something happens.
+`getRemainingResults()` là post-stream drain. Nó lặp cho đến khi mọi tool được yield. Trong mỗi lần lặp, nó xử lý hàng đợi (bắt đầu bất kỳ tool nào mới được mở khóa), yield bất kỳ kết quả nào đã hoàn thành qua `getCompletedResults()`, và sau đó -- nếu các tool vẫn đang thực thi nhưng không có gì mới hoàn thành -- sử dụng `Promise.race` để idle-wait trên bất kỳ cái nào hoàn thành trước: promise của bất kỳ tool đang thực thi nào, hoặc một tín hiệu tiến trình có sẵn. Điều này tránh busy-polling trong khi vẫn đánh thức ngay khi có điều gì đó xảy ra. Khi không có tool nào hoàn thành và không có gì mới có thể bắt đầu, bộ thực thi chờ bất kỳ tool đang thực thi nào hoàn thành (hoặc tiến trình đến). Điều này tránh busy-polling trong khi vẫn đánh thức ngay khi có điều gì đó xảy ra.
 
-### Order Preservation
+### Bảo Toàn Thứ Tự (Order Preservation)
 
-Results are yielded in the order tools were *received*, not the order they *completed*. This is a deliberate design choice.
+Kết quả được yield theo thứ tự các tool được *nhận*, không phải thứ tự chúng *hoàn thành*. Đây là một lựa chọn thiết kế có chủ đích.
 
-Consider a model response that requests `[Read("a.ts"), Read("b.ts"), Read("c.ts")]`. All three start concurrently. `c.ts` finishes first (it is smaller), then `a.ts`, then `b.ts`. If results were yielded in completion order, the conversation would show:
+Hãy xem xét phản hồi model yêu cầu `[Read("a.ts"), Read("b.ts"), Read("c.ts")]`. Cả ba bắt đầu đồng thời. `c.ts` hoàn thành trước (nó nhỏ hơn), rồi `a.ts`, rồi `b.ts`. Nếu kết quả được yield theo thứ tự hoàn thành, cuộc hội thoại sẽ hiển thị:
 
 ```
 Tool result: c.ts contents
@@ -276,19 +276,19 @@ Tool result: a.ts contents
 Tool result: b.ts contents
 ```
 
-But the model emitted them in a-b-c order. The conversation history must match the model's expectation, or the next turn will be confused about which result corresponds to which request. By yielding in arrival order, the conversation stays coherent:
+Nhưng model phát ra chúng theo thứ tự a-b-c. Lịch sử hội thoại phải khớp với kỳ vọng của model, hoặc lượt tiếp theo sẽ bị nhầm lẫn về kết quả nào tương ứng với yêu cầu nào. Bằng cách yield theo thứ tự đến, cuộc hội thoại giữ tính nhất quán:
 
 ```
-Tool result: a.ts contents  (completed second, yielded first)
-Tool result: b.ts contents  (completed third, yielded second)
-Tool result: c.ts contents  (completed first, yielded third)
+Tool result: a.ts contents  (hoàn thành thứ hai, yield thứ nhất)
+Tool result: b.ts contents  (hoàn thành thứ ba, yield thứ hai)
+Tool result: c.ts contents  (hoàn thành thứ nhất, yield thứ ba)
 ```
 
-The cost is minor: if tool 1 is slow and tools 2-5 are fast, the fast results sit in buffers until tool 1 finishes. But the alternative -- conversation incoherence -- is far worse.
+Chi phí là nhỏ: nếu tool 1 chậm và tool 2-5 nhanh, các kết quả nhanh ngồi trong buffer cho đến khi tool 1 hoàn thành. Nhưng giải pháp thay thế -- sự không nhất quán của cuộc hội thoại -- thì tệ hơn nhiều.
 
-### discard(): The Streaming Fallback Escape Hatch
+### discard(): Lối Thoát Dự Phòng Streaming Fallback
 
-When the API response stream fails mid-way (network error, server disconnect), the system retries with a new API call. But the streaming executor may have already started tools from the failed attempt. Those results are now orphaned -- they correspond to a response that was never fully received.
+Khi API response stream thất bại giữa chừng (lỗi mạng, server ngắt kết nối), hệ thống thử lại với một lần gọi API mới. Nhưng streaming executor có thể đã bắt đầu các tool từ lần thử thất bại. Các kết quả đó bây giờ là mồ côi -- chúng tương ứng với một phản hồi không bao giờ được nhận đầy đủ.
 
 ```typescript
 discard(): void {
@@ -296,71 +296,71 @@ discard(): void {
 }
 ```
 
-Setting `discarded = true` causes:
-- `getCompletedResults()` returns immediately with no results.
-- `getRemainingResults()` returns immediately with no results.
-- Any tool that starts executing checks `getAbortReason()`, sees `streaming_fallback`, and gets a synthetic error instead of actually running.
+Đặt `discarded = true` gây ra:
+- `getCompletedResults()` trả về ngay lập tức với không có kết quả.
+- `getRemainingResults()` trả về ngay lập tức với không có kết quả.
+- Bất kỳ tool nào bắt đầu thực thi kiểm tra `getAbortReason()`, thấy `streaming_fallback`, và nhận lỗi tổng hợp thay vì thực sự chạy.
 
-The discarded executor is abandoned. A fresh executor is created for the retry attempt.
-
----
-
-## Tool Concurrency Properties
-
-Each built-in tool declares its concurrency characteristics through the `isConcurrencySafe()` method. The classification is not arbitrary -- it reflects the tool's actual effect on shared state.
-
-| Tool | Concurrency Safe | Condition | Rationale |
-|------|-----------------|-----------|-----------|
-| **Read** | Always | -- | Pure read. No side effects. |
-| **Grep** | Always | -- | Pure read. Wraps ripgrep. |
-| **Glob** | Always | -- | Pure read. File listing. |
-| **Fetch** | Always | -- | HTTP GET. No local side effects. |
-| **WebSearch** | Always | -- | API call to search provider. |
-| **Bash** | Sometimes | Read-only commands only | `isReadOnly()` parses the command and classifies subcommands. `ls`, `git status`, `cat`, `grep` are safe. `rm`, `mkdir`, `mv` are not. |
-| **Edit** | Never | -- | Modifies files. Two concurrent edits to the same file corrupt it. |
-| **Write** | Never | -- | Creates or overwrites files. Same corruption risk. |
-| **NotebookEdit** | Never | -- | Modifies `.ipynb` files. |
-
-The Bash tool's classification deserves elaboration. It uses `splitCommandWithOperators()` to decompose compound commands (`&&`, `||`, `;`, `|`), then classifies each subcommand against known-safe sets:
-
-- **Search commands**: `grep`, `rg`, `find`, `fd`, `ag`, `ack`
-- **Read commands**: `cat`, `head`, `tail`, `wc`, `jq`, `less`, `file`, `stat`
-- **List commands**: `ls`, `tree`, `du`, `df`
-- **Neutral commands**: `echo`, `printf` (no side effects but not "reads")
-
-A compound command is read-only only if every non-neutral subcommand is in the search, read, or list set. `ls -la && cat README.md` is safe. `ls -la && rm -rf build/` is not -- the `rm` contaminates the entire command.
+Bộ thực thi bị hủy được bỏ lại. Một bộ thực thi mới được tạo cho lần thử lại.
 
 ---
 
-## The Interrupt Behavior Contract
+## Các Thuộc Tính Đồng Thời Của Tool
 
-While tools are executing, the user can type a new message. What should happen? The answer depends on the tool.
+Mỗi tool tích hợp khai báo các đặc tính đồng thời thông qua phương thức `isConcurrencySafe()`. Phân loại không tùy tiện -- nó phản ánh hiệu ứng thực tế của tool trên trạng thái chia sẻ.
 
-Each tool declares an `interruptBehavior()` method that returns either `'cancel'` or `'block'`:
+| Tool | An Toàn Đồng Thời | Điều Kiện | Lý Do |
+|------|------------------|-----------|-------|
+| **Read** | Luôn luôn | -- | Đọc thuần túy. Không có tác dụng phụ. |
+| **Grep** | Luôn luôn | -- | Đọc thuần túy. Bọc ripgrep. |
+| **Glob** | Luôn luôn | -- | Đọc thuần túy. Liệt kê file. |
+| **Fetch** | Luôn luôn | -- | HTTP GET. Không có tác dụng phụ cục bộ. |
+| **WebSearch** | Luôn luôn | -- | Gọi API đến nhà cung cấp tìm kiếm. |
+| **Bash** | Đôi khi | Chỉ các lệnh chỉ đọc | `isReadOnly()` phân tích lệnh và phân loại các lệnh con. `ls`, `git status`, `cat`, `grep` là an toàn. `rm`, `mkdir`, `mv` thì không. |
+| **Edit** | Không bao giờ | -- | Sửa đổi file. Hai lệnh edit đồng thời vào cùng file sẽ làm hỏng nó. |
+| **Write** | Không bao giờ | -- | Tạo hoặc ghi đè file. Cùng nguy cơ làm hỏng. |
+| **NotebookEdit** | Không bao giờ | -- | Sửa đổi file `.ipynb`. |
 
-- **`'cancel'`**: Stop the tool immediately, discard partial results, and process the new user message. Used by tools where partial execution is harmless (reads, searches).
-- **`'block'`**: Keep the tool running to completion. The user's new message waits. Used by tools where interruption would leave the system in an inconsistent state (writes mid-flight, long-running bash commands). This is the default.
+Phân loại của tool Bash xứng đáng được giải thích thêm. Nó sử dụng `splitCommandWithOperators()` để phân rã các lệnh ghép (`&&`, `||`, `;`, `|`), rồi phân loại từng lệnh con theo các tập hợp đã biết là an toàn:
 
-The streaming executor tracks the interruptible state of the current tool set:
+- **Lệnh tìm kiếm (search commands)**: `grep`, `rg`, `find`, `fd`, `ag`, `ack`
+- **Lệnh đọc (read commands)**: `cat`, `head`, `tail`, `wc`, `jq`, `less`, `file`, `stat`
+- **Lệnh liệt kê (list commands)**: `ls`, `tree`, `du`, `df`
+- **Lệnh trung tính (neutral commands)**: `echo`, `printf` (không có tác dụng phụ nhưng không phải "reads")
 
-The interruptible state is updated by checking all currently executing tools: the set is interruptible only when every executing tool supports cancellation. If even one tool's interrupt behavior is `'block'`, the entire set is treated as non-interruptible.
-
-The UI only shows an "interruptible" indicator when ALL executing tools support cancellation. If even one tool is `'block'`, the entire set is treated as non-interruptible. This is conservative but correct: you cannot meaningfully interrupt a batch where one tool would keep running anyway.
-
-When the user does interrupt and all tools are cancellable, the abort controller fires with reason `'interrupt'`. The executor's `getAbortReason()` method checks each tool's interrupt behavior individually -- a `'cancel'` tool gets a synthetic `user_interrupted` error, while a `'block'` tool (which would not be present in a fully interruptible set, but the code handles the edge case) continues running.
+Một lệnh ghép chỉ đọc khi mọi lệnh con không trung tính đều nằm trong tập hợp tìm kiếm, đọc, hoặc liệt kê. `ls -la && cat README.md` là an toàn. `ls -la && rm -rf build/` thì không -- `rm` làm nhiễm toàn bộ lệnh.
 
 ---
 
-## Context Modifiers: The Serial-Only Contract
+## Hợp Đồng Hành Vi Ngắt (Interrupt Behavior Contract)
 
-Context modifiers are functions of type `(context: ToolUseContext) => ToolUseContext`. They let a tool say "I've changed something about the execution environment that subsequent tools need to know about."
+Trong khi các tool đang thực thi, người dùng có thể gõ một tin nhắn mới. Điều gì nên xảy ra? Câu trả lời phụ thuộc vào tool.
 
-The contract is simple: **context modifiers are only applied for serial (non-concurrent-safe) tools.** This is stated explicitly in the source:
+Mỗi tool khai báo phương thức `interruptBehavior()` trả về `'cancel'` hoặc `'block'`:
+
+- **`'cancel'`**: Dừng tool ngay lập tức, loại bỏ kết quả một phần, và xử lý tin nhắn người dùng mới. Được sử dụng bởi các tool mà việc thực thi một phần là vô hại (đọc, tìm kiếm).
+- **`'block'`**: Tiếp tục tool cho đến khi hoàn thành. Tin nhắn mới của người dùng chờ đợi. Được sử dụng bởi các tool mà việc ngắt sẽ để lại hệ thống trong trạng thái không nhất quán (ghi đang thực hiện, các lệnh bash chạy lâu). Đây là mặc định.
+
+Streaming executor theo dõi trạng thái có thể ngắt của tập tool hiện tại:
+
+Trạng thái có thể ngắt được cập nhật bằng cách kiểm tra tất cả các tool đang thực thi: tập hợp chỉ có thể ngắt khi mọi tool đang thực thi đều hỗ trợ hủy. Nếu ngay cả một tool có interrupt behavior là `'block'`, toàn bộ tập hợp được coi là không thể ngắt.
+
+UI chỉ hiển thị chỉ báo "có thể ngắt" khi TẤT CẢ các tool đang thực thi hỗ trợ hủy. Nếu ngay cả một tool là `'block'`, toàn bộ tập hợp được coi là không thể ngắt. Điều này bảo thủ nhưng đúng: bạn không thể có ý nghĩa ngắt một lô mà một tool vẫn sẽ tiếp tục chạy.
+
+Khi người dùng ngắt và tất cả các tool đều có thể hủy, abort controller kích hoạt với lý do `'interrupt'`. Phương thức `getAbortReason()` của bộ thực thi kiểm tra interrupt behavior của từng tool riêng lẻ -- một tool `'cancel'` nhận lỗi tổng hợp `user_interrupted`, trong khi một tool `'block'` (sẽ không có mặt trong một tập hợp hoàn toàn có thể ngắt, nhưng code xử lý trường hợp biên) tiếp tục chạy.
+
+---
+
+## Context Modifier: Hợp Đồng Chỉ Tuần Tự
+
+Context modifier là các hàm của kiểu `(context: ToolUseContext) => ToolUseContext`. Chúng cho phép một tool nói "Tôi đã thay đổi điều gì đó về môi trường thực thi mà các tool tiếp theo cần biết."
+
+Hợp đồng rất đơn giản: **context modifier chỉ được áp dụng cho các tool tuần tự (không an toàn để đồng thời).** Điều này được nêu rõ ràng trong source:
 
 ```typescript
-// NOTE: we currently don't support context modifiers for concurrent
-//       tools. None are actively being used, but if we want to use
-//       them in concurrent tools, we need to support that here.
+// NOTE: chúng ta hiện không hỗ trợ context modifier cho các tool đồng thời.
+//       Không có modifier nào đang được sử dụng, nhưng nếu chúng ta muốn sử dụng
+//       chúng trong các tool đồng thời, chúng ta cần hỗ trợ ở đây.
 if (!tool.isConcurrencySafe && contextModifiers.length > 0) {
   for (const modifier of contextModifiers) {
     this.toolUseContext = modifier(this.toolUseContext)
@@ -368,32 +368,32 @@ if (!tool.isConcurrencySafe && contextModifiers.length > 0) {
 }
 ```
 
-In the batch orchestration path (`toolOrchestration.ts`), concurrent batch modifiers are collected and applied after the batch completes, in tool-submission order. This means concurrent tools within a batch cannot see each other's context changes, but the batch after them can.
+Trong đường dẫn điều phối theo lô (`toolOrchestration.ts`), các modifier của lô đồng thời được thu thập và áp dụng sau khi lô hoàn thành, theo thứ tự nộp tool. Điều này có nghĩa là các tool đồng thời trong một lô không thể thấy các thay đổi context của nhau, nhưng lô sau chúng có thể.
 
-The asymmetry is intentional. If Tool A modifies context and Tool B reads that context, they have a data dependency. Data dependencies mean they cannot run concurrently. By definition, if two tools are concurrency-safe, neither should depend on the other's context modifications. The system enforces this by deferring application.
-
----
-
-## Apply This
-
-The concurrency patterns in Claude Code generalize to any system that orchestrates multiple independent operations. Three principles are worth extracting.
-
-**Partition by safety, not by type.** The `isConcurrencySafe(input)` method receives the parsed input, not just the tool name. This per-invocation classification is more precise than a static "this tool type is always safe" declaration. In your own systems, inspect the operation's arguments before deciding whether to parallelize. A database read is safe to parallelize; a database write to the same row is not. The operation type alone does not tell you enough.
-
-**Speculative execution during I/O waits.** The streaming executor starts tools while the API response is still arriving. The same pattern applies anywhere you have a slow producer and fast consumers: start processing early items while later items are still being generated. HTTP/2 server push, compiler pipeline parallelism, and speculative CPU execution all share this structure. The key requirement is that you can identify independent work before the full instruction set is available.
-
-**Preserve submission order in results.** Yielding results in completion order is tempting -- it minimizes latency to first result. But if the consumer (in this case, the language model) expects results in a specific order, reordering them creates confusion that costs more time to resolve than the latency savings. Buffer completed results and release them in the order they were requested. The implementation cost is a simple array walk; the correctness benefit is absolute.
-
-The streaming executor pattern is particularly powerful for agent systems. Any time your agent loop involves a "think, then act" cycle where the thinking phase produces multiple independent actions, you can overlap the tail of thinking with the beginning of acting. The savings are proportional to the ratio of think-time to act-time. For language model agents, where think-time (API response generation) dominates, the savings are substantial.
+Sự bất đối xứng là có chủ đích. Nếu Tool A sửa đổi context và Tool B đọc context đó, chúng có sự phụ thuộc dữ liệu (data dependency). Phụ thuộc dữ liệu có nghĩa là chúng không thể chạy đồng thời. Theo định nghĩa, nếu hai tool an toàn để đồng thời, không cái nào nên phụ thuộc vào sửa đổi context của cái kia. Hệ thống thực thi điều này bằng cách hoãn áp dụng.
 
 ---
 
-## Summary
+## Áp Dụng Điều Này (Apply This)
 
-Claude Code's concurrency system operates at two levels. The partition algorithm (`partitionToolCalls`) groups consecutive concurrency-safe tools into batches that run in parallel, while isolating unsafe tools into serial batches where each tool sees the effects of the one before it. The streaming tool executor (`StreamingToolExecutor`) goes further, starting tools speculatively as they arrive during model response streaming, overlapping tool execution with response generation.
+Các pattern đồng thời trong Claude Code tổng quát hóa cho bất kỳ hệ thống nào điều phối nhiều hoạt động độc lập. Ba nguyên tắc đáng rút ra.
 
-The safety model is conservative by design. Concurrency safety is determined per-invocation by inspecting parsed inputs. Unknown tools default to serial. Parsing failures default to serial. Exceptions in safety checks default to serial. The system never guesses that something is safe to parallelize -- the tool must affirmatively declare it.
+**Phân vùng theo an toàn, không phải theo loại.** Phương thức `isConcurrencySafe(input)` nhận đầu vào đã parse, không chỉ tên tool. Phân loại theo từng lần gọi này chính xác hơn một khai báo tĩnh "loại tool này luôn an toàn." Trong các hệ thống của bạn, hãy kiểm tra các đối số của hoạt động trước khi quyết định có song song hóa không. Một lần đọc cơ sở dữ liệu an toàn để song song hóa; một lần ghi cơ sở dữ liệu vào cùng hàng thì không. Loại hoạt động một mình không đủ để cho bạn biết.
 
-Error handling follows the dependency structure of the tools. Bash errors cascade to siblings because shell commands often form implicit pipelines. Read and search errors are isolated because they are independent operations. The abort controller hierarchy -- query controller, sibling controller, per-tool controller -- gives each level the ability to cancel its scope without disrupting the level above.
+**Thực thi đầu cơ trong khi chờ I/O.** Streaming executor bắt đầu các tool trong khi phản hồi API vẫn đang đến. Cùng pattern áp dụng ở bất cứ đâu bạn có một producer chậm và các consumer nhanh: bắt đầu xử lý các mục sớm trong khi các mục sau vẫn đang được tạo ra. HTTP/2 server push, tính song song pipeline của compiler, và thực thi đầu cơ của CPU đều chia sẻ cấu trúc này. Yêu cầu chính là bạn có thể xác định công việc độc lập trước khi toàn bộ tập lệnh có sẵn.
 
-The result is a system that extracts maximum parallelism from the model's tool requests while maintaining the invariant that the conversation history reflects a coherent, ordered sequence of actions. The model sees results in the order it requested them. The user sees tools complete as fast as the underlying operations allow. The gap between those two -- execution speed vs. presentation order -- is bridged by buffering, and that buffer is the simplest part of the entire system.
+**Bảo toàn thứ tự nộp trong kết quả.** Việc yield kết quả theo thứ tự hoàn thành thật hấp dẫn -- nó giảm thiểu độ trễ đến kết quả đầu tiên. Nhưng nếu người tiêu dùng (trong trường hợp này, là language model) mong đợi kết quả theo thứ tự cụ thể, việc sắp xếp lại chúng tạo ra sự nhầm lẫn tốn nhiều thời gian hơn để giải quyết so với tiết kiệm độ trễ. Buffer các kết quả đã hoàn thành và giải phóng chúng theo thứ tự chúng được yêu cầu. Chi phí triển khai là một lần duyệt mảng đơn giản; lợi ích đúng đắn là tuyệt đối.
+
+Pattern streaming executor đặc biệt mạnh mẽ cho các hệ thống agent. Bất cứ khi nào vòng lặp agent của bạn liên quan đến chu kỳ "suy nghĩ, rồi hành động" nơi giai đoạn suy nghĩ tạo ra nhiều hành động độc lập, bạn có thể chồng lấp đuôi của giai đoạn suy nghĩ với phần đầu của giai đoạn hành động. Tiết kiệm tỷ lệ thuận với tỷ lệ thời gian suy nghĩ so với thời gian hành động. Đối với các agent language model, nơi thời gian suy nghĩ (tạo phản hồi API) chiếm ưu thế, tiết kiệm là đáng kể.
+
+---
+
+## Tóm Tắt
+
+Hệ thống đồng thời của Claude Code hoạt động ở hai cấp độ. Thuật toán phân vùng (`partitionToolCalls`) nhóm các tool an toàn để đồng thời liên tiếp vào các lô chạy song song, trong khi cô lập các tool không an toàn vào các lô tuần tự nơi mỗi tool thấy các hiệu ứng của tool trước đó. Streaming tool executor (`StreamingToolExecutor`) đi xa hơn, bắt đầu các tool một cách đầu cơ khi chúng đến trong quá trình streaming phản hồi model, chồng lấp thực thi tool với việc tạo phản hồi.
+
+Mô hình an toàn là bảo thủ theo thiết kế. Tính an toàn đồng thời được xác định theo từng lần gọi bằng cách kiểm tra đầu vào đã parse. Các tool không xác định mặc định về tuần tự. Lỗi parse mặc định về tuần tự. Các exception trong kiểm tra an toàn mặc định về tuần tự. Hệ thống không bao giờ đoán rằng điều gì đó an toàn để song song hóa -- tool phải khai báo khẳng định điều đó.
+
+Xử lý lỗi theo cấu trúc phụ thuộc của các tool. Lỗi Bash cascade đến sibling vì các lệnh shell thường tạo thành các pipeline ngầm. Lỗi đọc và tìm kiếm bị cô lập vì chúng là các hoạt động độc lập. Hệ thống phân cấp abort controller -- query controller, sibling controller, per-tool controller -- cung cấp cho mỗi cấp độ khả năng hủy phạm vi của nó mà không làm gián đoạn cấp độ trên.
+
+Kết quả là một hệ thống trích xuất tính song song tối đa từ các yêu cầu tool của model trong khi duy trì bất biến rằng lịch sử hội thoại phản ánh một chuỗi hành động có thứ tự, nhất quán. Model thấy kết quả theo thứ tự nó yêu cầu chúng. Người dùng thấy các tool hoàn thành nhanh nhất có thể theo các hoạt động cơ bản cho phép. Khoảng cách giữa hai điều đó -- tốc độ thực thi vs. thứ tự trình bày -- được thu hẹp bởi buffering, và buffer đó là phần đơn giản nhất của toàn bộ hệ thống.

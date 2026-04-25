@@ -1,10 +1,10 @@
-# Chapter 4: Talking to Claude -- The API Layer
+# Chapter 4: Giao tiếp với Claude -- Tầng API
 
-Chapter 3 established where state lives and how the two tiers communicate. Now we follow what happens when that state is put to use: the system needs to talk to a language model. Everything in Claude Code -- the bootstrap sequence, the state system, the permission framework -- exists to serve this moment.
+Chapter 3 đã thiết lập nơi state được lưu trữ và cách hai tầng giao tiếp với nhau. Bây giờ chúng ta theo dõi điều gì xảy ra khi state đó được đưa vào sử dụng: hệ thống cần nói chuyện với một mô hình ngôn ngữ. Mọi thứ trong Claude Code -- trình tự khởi động (bootstrap), hệ thống state, khung phân quyền -- đều tồn tại để phục vụ thời điểm này.
 
-This layer handles more failure modes than any other part of the system. It must route through four cloud providers via a single transparent interface. It must construct system prompts with byte-level awareness of how the server's prompt cache works, because a single misplaced section can bust a cache worth 50,000+ tokens. It must stream responses with active failure detection, because TCP connections die silently. And it must maintain session-stable invariants so that mid-conversation changes to feature flags do not cause invisible performance cliffs.
+Tầng này xử lý nhiều tình huống lỗi hơn bất kỳ phần nào khác trong hệ thống. Nó phải định tuyến qua bốn nhà cung cấp đám mây thông qua một giao diện trong suốt duy nhất. Nó phải xây dựng system prompt với nhận thức ở cấp độ byte về cách prompt cache của server hoạt động, bởi vì chỉ một section bị đặt sai vị trí có thể phá vỡ một cache trị giá hơn 50.000 token. Nó phải stream các phản hồi với tính năng phát hiện lỗi chủ động, vì các kết nối TCP có thể chết một cách im lặng. Và nó phải duy trì các bất biến ổn định theo session để các thay đổi giữa chừng đối với feature flag không gây ra các ngưỡng hiệu năng vô hình.
 
-Let us trace a single API call from start to finish.
+Hãy theo dõi một API call duy nhất từ đầu đến cuối.
 
 ```mermaid
 sequenceDiagram
@@ -42,9 +42,9 @@ sequenceDiagram
 
 ---
 
-## The Multi-Provider Client Factory
+## Client Factory Đa Nhà Cung Cấp
 
-The `getAnthropicClient()` function is the single factory for all model communication. It returns an Anthropic SDK client configured for whichever provider the deployment targets:
+Hàm `getAnthropicClient()` là factory duy nhất cho tất cả giao tiếp với mô hình. Nó trả về một Anthropic SDK client được cấu hình cho bất kỳ nhà cung cấp nào mà deployment hướng đến:
 
 ```mermaid
 graph LR
@@ -56,49 +56,49 @@ graph LR
     SDK --> CL["callModel()"]
 ```
 
-The dispatch is entirely environment-variable driven, evaluated in a fixed priority order. All four provider-specific SDK classes are cast to `Anthropic` via `as unknown as Anthropic`. The comment in the source is refreshingly honest: "we have always been lying about the return type." This deliberate type erasure means every consumer sees a uniform interface. The rest of the codebase never branches on provider.
+Việc phân phối hoàn toàn được điều khiển bởi biến môi trường, được đánh giá theo thứ tự ưu tiên cố định. Cả bốn class SDK dành riêng cho từng nhà cung cấp đều được ép kiểu sang `Anthropic` thông qua `as unknown as Anthropic`. Bình luận trong mã nguồn thẳng thắn một cách thú vị: "we have always been lying about the return type." Việc xóa kiểu có chủ ý này có nghĩa là mọi người dùng đều thấy một giao diện thống nhất. Phần còn lại của codebase không bao giờ phân nhánh theo nhà cung cấp.
 
-Each provider SDK is dynamically imported -- `AnthropicBedrock`, `AnthropicFoundry`, `AnthropicVertex` are heavy modules with their own dependency trees. The dynamic import ensures unused providers never load.
+Mỗi SDK nhà cung cấp được import động -- `AnthropicBedrock`, `AnthropicFoundry`, `AnthropicVertex` là các module nặng với cây phụ thuộc riêng của chúng. Import động đảm bảo các nhà cung cấp không được sử dụng sẽ không bao giờ được tải.
 
-Provider selection is determined at startup and stored in bootstrap `STATE`. The query loop never checks which provider is active. Switching from Direct API to Bedrock is a configuration change, not a code change.
+Việc lựa chọn nhà cung cấp được xác định khi khởi động và lưu trữ trong bootstrap `STATE`. Query loop không bao giờ kiểm tra nhà cung cấp nào đang hoạt động. Chuyển từ Direct API sang Bedrock là thay đổi cấu hình, không phải thay đổi mã.
 
-### The buildFetch Wrapper
+### Wrapper buildFetch
 
-Every outbound fetch gets wrapped to inject an `x-client-request-id` header -- a UUID generated per request. When a request times out, the server never assigns a request ID to the response. Without the client-side ID, the API team cannot correlate the timeout with server-side logs. This header bridges that gap. It is only sent to first-party Anthropic endpoints -- third-party providers might reject unknown headers.
+Mọi fetch gửi đi đều được bọc để chèn header `x-client-request-id` -- một UUID được tạo cho mỗi request. Khi một request timeout, server không bao giờ gán request ID cho phản hồi. Nếu không có client-side ID, nhóm API không thể liên kết timeout với log phía server. Header này lấp đầy khoảng trống đó. Nó chỉ được gửi đến các endpoint Anthropic first-party -- các nhà cung cấp bên thứ ba có thể từ chối các header không xác định.
 
 ---
 
-## System Prompt Construction
+## Xây Dựng System Prompt
 
-The system prompt is the most cache-sensitive artifact in the entire system. Claude's API provides server-side prompt caching: identical prompt prefixes across requests can be cached, saving both latency and cost. A 200K-token conversation might have 50-70K tokens that are identical to the previous turn. Busting that cache forces the server to re-process all of it.
+System prompt là artifact nhạy cảm nhất với cache trong toàn bộ hệ thống. API của Claude cung cấp server-side prompt caching: các tiền tố prompt giống hệt nhau giữa các request có thể được cache, tiết kiệm cả độ trễ lẫn chi phí. Một cuộc hội thoại 200K token có thể có 50-70K token giống với lần trước. Phá vỡ cache đó buộc server phải xử lý lại tất cả.
 
-### The Dynamic Boundary Marker
+### Dấu Phân Cách Động (Dynamic Boundary Marker)
 
-The prompt is built as an array of string sections with a critical dividing line:
+Prompt được xây dựng dưới dạng một mảng các section chuỗi với một đường phân chia quan trọng:
 
 ```mermaid
 flowchart TD
-    subgraph Static["Static Content (cacheScope: global)"]
+    subgraph Static["Nội dung tĩnh (cacheScope: global)"]
         direction TB
-        S1["Identity & intro"]
-        S2["System behavior rules"]
-        S3["Doing tasks guidance"]
-        S4["Actions guidance"]
-        S5["Tool usage instructions"]
-        S6["Tone & style"]
-        S7["Output efficiency"]
+        S1["Định danh & giới thiệu"]
+        S2["Quy tắc hành vi hệ thống"]
+        S3["Hướng dẫn thực hiện nhiệm vụ"]
+        S4["Hướng dẫn hành động"]
+        S5["Hướng dẫn sử dụng tool"]
+        S6["Giọng điệu & phong cách"]
+        S7["Hiệu quả đầu ra"]
     end
 
     B["=== DYNAMIC BOUNDARY ==="]
 
-    subgraph Dynamic["Dynamic Content (per-session)"]
+    subgraph Dynamic["Nội dung động (theo session)"]
         direction TB
-        D1["Session guidance"]
+        D1["Hướng dẫn session"]
         D2["Memory (CLAUDE.md)"]
-        D3["Environment info"]
-        D4["Language preference"]
-        D5["MCP instructions (DANGEROUS: uncached)"]
-        D6["Output style"]
+        D3["Thông tin môi trường"]
+        D4["Tùy chọn ngôn ngữ"]
+        D5["Hướng dẫn MCP (NGUY HIỂM: không được cache)"]
+        D6["Phong cách đầu ra"]
     end
 
     Static --> B --> Dynamic
@@ -108,108 +108,108 @@ flowchart TD
     style Dynamic fill:#ddf,stroke:#333
 ```
 
-Everything before the boundary is identical across sessions, users, and organizations -- it gets the highest tier of server-side caching. Everything after contains user-specific content and drops to per-session caching.
+Mọi thứ trước ranh giới đều giống hệt nhau giữa các session, người dùng và tổ chức -- nó nhận được tầng cache phía server cao nhất. Mọi thứ sau đó chứa nội dung dành riêng cho người dùng và giảm xuống caching theo session.
 
-The naming convention for sections is deliberately loud. Adding a new section requires choosing between `systemPromptSection` (safe, cached) and `DANGEROUS_uncachedSystemPromptSection` (cache-breaking, requires a reason string). The `_reason` parameter is unused at runtime but serves as mandatory documentation -- every cache-breaking section carries its justification in the source code.
+Quy ước đặt tên cho các section có chủ ý gây chú ý. Thêm một section mới yêu cầu lựa chọn giữa `systemPromptSection` (an toàn, được cache) và `DANGEROUS_uncachedSystemPromptSection` (phá vỡ cache, cần chuỗi lý do). Tham số `_reason` không được sử dụng trong runtime nhưng đóng vai trò như tài liệu bắt buộc -- mỗi section phá vỡ cache mang theo lý giải của nó trong mã nguồn.
 
-### The 2^N Problem
+### Vấn đề 2^N
 
-A comment in `prompts.ts` explains why conditional sections must go after the boundary:
+Một bình luận trong `prompts.ts` giải thích tại sao các section có điều kiện phải đặt sau ranh giới:
 
 > Each conditional here is a runtime bit that would otherwise multiply the Blake2b prefix hash variants (2^N).
 
-Every boolean condition before the boundary doubles the number of unique global cache entries. Three conditionals create 8 variants; five create 32. The static sections are deliberately unconditional. Compile-time feature flags (resolved by the bundler) are acceptable before the boundary. Runtime checks (is this Haiku? does the user have auto mode?) must go after.
+Mỗi điều kiện boolean trước ranh giới nhân đôi số lượng các mục cache toàn cục duy nhất. Ba điều kiện tạo ra 8 biến thể; năm điều kiện tạo ra 32. Các section tĩnh cố tình không có điều kiện. Feature flag compile-time (được bundler giải quyết) được chấp nhận trước ranh giới. Kiểm tra runtime (đây có phải Haiku không? người dùng có chế độ tự động không?) phải đặt sau đó.
 
-This is the kind of constraint that is invisible until you violate it. A well-intentioned engineer adding a user-setting-gated section before the boundary could silently fragment the global cache and double the fleet's prompt processing costs.
+Đây là loại ràng buộc không thấy được cho đến khi bạn vi phạm nó. Một kỹ sư với ý định tốt thêm một section được kiểm soát bởi user-setting trước ranh giới có thể âm thầm phân mảnh global cache và nhân đôi chi phí xử lý prompt của toàn hệ thống.
 
 ---
 
 ## Streaming
 
-### Raw SSE Over SDK Abstractions
+### SSE Thô Thay Vì Các Abstraction SDK
 
-The streaming implementation uses the raw `Stream<BetaRawMessageStreamEvent>` rather than the SDK's higher-level `BetaMessageStream`. The reason: `BetaMessageStream` calls `partialParse()` on every `input_json_delta` event. For tool calls with large JSON inputs (file edits with hundreds of lines), this re-parses the growing JSON string from scratch on every chunk -- O(n^2) behavior. Claude Code handles tool input accumulation itself, so the partial parsing is pure waste.
+Triển khai streaming sử dụng `Stream<BetaRawMessageStreamEvent>` thô thay vì `BetaMessageStream` cấp cao hơn của SDK. Lý do: `BetaMessageStream` gọi `partialParse()` trên mọi sự kiện `input_json_delta`. Đối với các tool call với đầu vào JSON lớn (chỉnh sửa file với hàng trăm dòng), điều này phân tích lại chuỗi JSON đang phát triển từ đầu với mỗi chunk -- hành vi O(n^2). Claude Code tự xử lý việc tích lũy đầu vào tool, vì vậy việc phân tích một phần là lãng phí thuần túy.
 
-### The Idle Watchdog
+### Watchdog Nhàn Rỗi (Idle Watchdog)
 
-TCP connections can die without notification. The server may crash, a load balancer may silently drop the connection, or a corporate proxy may time out. The SDK's request timeout only covers the initial fetch -- once HTTP 200 arrives, the timeout is satisfied. If the streaming body stops, nothing catches it.
+Các kết nối TCP có thể chết mà không có thông báo. Server có thể gặp sự cố, load balancer có thể âm thầm hủy kết nối, hoặc proxy doanh nghiệp có thể timeout. Timeout request của SDK chỉ bao gồm fetch ban đầu -- một khi HTTP 200 đến, timeout được thỏa mãn. Nếu streaming body dừng lại, không có gì bắt được nó.
 
-The watchdog: a `setTimeout` that resets on every received chunk. If no chunks arrive for 90 seconds, the stream is aborted and the system falls back to a non-streaming retry. A warning fires at the 45-second mark. When the watchdog fires, it logs the event with the client request ID for correlation.
+Watchdog: một `setTimeout` được reset trên mỗi chunk nhận được. Nếu không có chunk nào đến trong 90 giây, stream bị hủy và hệ thống chuyển sang thử lại không streaming. Một cảnh báo được kích hoạt ở mốc 45 giây. Khi watchdog kích hoạt, nó ghi lại sự kiện với client request ID để tương quan.
 
-### Non-Streaming Fallback
+### Dự Phòng Không Streaming
 
-When streaming fails mid-response (network error, stall, truncation), the system falls back to a synchronous `messages.create()` call. This handles proxy failures where the proxy returns HTTP 200 with a non-SSE body, or truncates the SSE stream partway through.
+Khi streaming thất bại giữa chừng (lỗi mạng, trì hoãn, cắt ngắn), hệ thống chuyển sang cuộc gọi `messages.create()` đồng bộ. Điều này xử lý các lỗi proxy nơi proxy trả về HTTP 200 với nội dung không phải SSE, hoặc cắt ngắn SSE stream giữa chừng.
 
-The fallback can be disabled when streaming tool execution is active, since a fallback would re-execute the entire request and potentially run tools twice.
-
----
-
-## Prompt Cache System
-
-### Three Tiers
-
-Prompt caching operates at three levels:
-
-**Ephemeral cache** (default): Per-session caching with a server-defined TTL (~5 minutes). All users get this.
-
-**1-hour TTL**: Eligible users get extended caching. Eligibility is determined by subscription status and latched in bootstrap state -- the `promptCache1hEligible` sticky latch from Chapter 3 ensures a mid-session overage flip does not change the TTL.
-
-**Global scope**: System prompt cache entries get cross-session, cross-organization sharing. The static portions of the prompt are identical for all Claude Code users, so a single cached copy serves everyone. Global scope is disabled when MCP tools are present, because MCP tool definitions are user-specific and would fragment the cache into millions of unique prefixes.
-
-### The Sticky Latches in Action
-
-The five sticky latches from Chapter 3 are evaluated here, during request construction. Each latch starts as `null` and, once set to `true`, remains `true` for the session. The comment above the latch block is precise: "Sticky-on latches for dynamic beta headers. Each header, once first sent, keeps being sent for the rest of the session so mid-session toggles don't change the server-side cache key and bust ~50-70K tokens."
-
-See Chapter 3, Section 3.1 for the full explanation of the latch pattern, the five specific latches, and why always-send-all-headers is not the right solution.
+Dự phòng có thể bị vô hiệu hóa khi streaming tool execution đang hoạt động, vì dự phòng sẽ thực thi lại toàn bộ request và có khả năng chạy tool hai lần.
 
 ---
 
-## The queryModel Generator
+## Hệ Thống Prompt Cache
 
-The `queryModel()` function is an async generator (~700 lines) that orchestrates the entire API call lifecycle. It yields `StreamEvent`, `AssistantMessage`, and `SystemAPIErrorMessage` objects.
+### Ba Tầng
 
-The request assembly follows a carefully ordered sequence:
+Prompt caching hoạt động ở ba cấp độ:
 
-1. **Kill switch check** -- safety valve for the most expensive model tier
-2. **Beta header assembly** -- model-specific, with sticky latches applied
-3. **Tool schema building** -- parallel via `Promise.all()`, deferred tools excluded until discovered
-4. **Message normalization** -- repair orphaned tool_use/tool_result mismatches, strip excess media, remove stale blocks
-5. **System prompt block construction** -- split at the dynamic boundary, assign cache scopes
-6. **Retry-wrapped streaming** -- handles 529 (overloaded), model fallback, thinking downgrade, OAuth refresh
+**Ephemeral cache** (mặc định): Caching theo session với TTL do server xác định (~5 phút). Tất cả người dùng đều nhận được điều này.
 
-### Output Token Cap
+**TTL 1 giờ**: Người dùng đủ điều kiện nhận caching mở rộng. Điều kiện được xác định theo trạng thái đăng ký và được chốt trong bootstrap state -- sticky latch `promptCache1hEligible` từ Chapter 3 đảm bảo việc vượt hạn mức giữa session không thay đổi TTL.
 
-The default output cap is 8,000 tokens, not the typical 32K or 64K. Production data showed that p99 output is 4,911 tokens -- standard limits over-reserve by 8-16x. When a response hits the cap (<1% of requests), it gets one clean retry at 64K. This saves significant cost at fleet scale.
+**Phạm vi toàn cục (Global scope)**: Các mục cache của system prompt được chia sẻ qua session và tổ chức. Các phần tĩnh của prompt giống hệt nhau cho tất cả người dùng Claude Code, vì vậy một bản sao được cache duy nhất phục vụ tất cả. Global scope bị vô hiệu hóa khi có MCP tool, vì định nghĩa MCP tool dành riêng cho người dùng và sẽ phân mảnh cache thành hàng triệu tiền tố duy nhất.
 
-### Error Handling and Retry
+### Sticky Latch Trong Thực Tiễn
 
-The `withRetry()` function is itself an async generator that yields `SystemAPIErrorMessage` events so the UI can display retry status. Retry strategies:
+Năm sticky latch từ Chapter 3 được đánh giá ở đây, trong quá trình xây dựng request. Mỗi latch bắt đầu là `null` và, một khi được đặt thành `true`, vẫn là `true` trong suốt session. Bình luận phía trên khối latch rất chính xác: "Sticky-on latches for dynamic beta headers. Each header, once first sent, keeps being sent for the rest of the session so mid-session toggles don't change the server-side cache key and bust ~50-70K tokens."
 
-- **529 (overloaded)**: Wait and retry, optionally downgrading fast mode
-- **Model fallback**: Primary model fails, try a fallback (e.g., Opus to Sonnet)
-- **Thinking downgrade**: Context window overflow triggers reduced thinking budget
-- **OAuth 401**: Refresh token and retry once
-
-The generator pattern means retry progress ("Server overloaded, retrying in 5s...") appears as a natural part of the event stream, not as a side-channel notification.
+Xem Chapter 3, Section 3.1 để biết giải thích đầy đủ về mẫu latch, năm latch cụ thể, và lý do tại sao việc luôn gửi tất cả header không phải là giải pháp đúng.
 
 ---
 
-## Apply This
+## Generator queryModel
 
-**Treat prompt caching as an architectural constraint, not a feature toggle.** Most LLM applications "turn on" caching. Claude Code treats it as a design constraint that shapes prompt ordering, section memoization, header latching, and configuration management. The difference between a well-structured prompt (cache hit on 50K tokens) and a poorly-structured one (full reprocessing every turn) is the single largest cost lever in the system.
+Hàm `queryModel()` là một async generator (~700 dòng) điều phối toàn bộ vòng đời API call. Nó yield các đối tượng `StreamEvent`, `AssistantMessage` và `SystemAPIErrorMessage`.
 
-**Use the DANGEROUS naming convention for costly escape hatches.** When a codebase has an invariant that is easy to violate accidentally, naming the escape hatch with a loud prefix does three things: makes violations visible in code review, forces documentation (the required reason parameter), and creates psychological friction toward the safe default. This generalizes beyond caching to any operation with invisible cost.
+Quá trình lắp ráp request tuân theo một trình tự được sắp xếp cẩn thận:
 
-**Build streaming with a watchdog, not just a timeout.** The SDK's request timeout satisfies on HTTP 200, but the response body can stop arriving at any point. A `setTimeout` that resets on every chunk catches this. The non-streaming fallback handles proxy failure modes (HTTP 200 with non-SSE body, mid-stream truncation) that are more common than you expect in corporate environments.
+1. **Kiểm tra kill switch** -- van an toàn cho tầng mô hình đắt nhất
+2. **Lắp ráp beta header** -- dành riêng cho mô hình, với sticky latch được áp dụng
+3. **Xây dựng tool schema** -- song song qua `Promise.all()`, các tool bị trì hoãn được loại trừ cho đến khi được phát hiện
+4. **Chuẩn hóa message** -- sửa lỗi ghép cặp tool_use/tool_result mồ côi, loại bỏ media thừa, xóa các block cũ
+5. **Xây dựng khối system prompt** -- phân chia tại ranh giới động, gán phạm vi cache
+6. **Streaming được bọc retry** -- xử lý 529 (quá tải), model fallback, hạ cấp thinking, làm mới OAuth
 
-**Make retry strategies yield-based, not exception-based.** By making the retry wrapper an async generator that yields status events, the caller displays retry progress as a natural part of the event stream. The model fallback pattern (Opus fails, try Sonnet) is particularly useful for production resilience.
+### Giới Hạn Token Đầu Ra
 
-**Separate the fast path from the full pipeline.** Not every API call needs tool search, advisor integration, thinking budgets, and streaming infrastructure. Claude Code's `queryHaiku()` function provides a streamlined path for internal operations (compaction, classification) that skips all agentic concerns. A separate function with a simplified interface prevents accidental complexity leakage.
+Giới hạn đầu ra mặc định là 8.000 token, không phải 32K hay 64K thông thường. Dữ liệu sản xuất cho thấy p99 đầu ra là 4.911 token -- giới hạn tiêu chuẩn dự trữ quá mức từ 8-16 lần. Khi một phản hồi chạm giới hạn (<1% request), nó nhận một lần thử lại sạch ở 64K. Điều này tiết kiệm chi phí đáng kể ở quy mô fleet.
+
+### Xử Lý Lỗi và Retry
+
+Hàm `withRetry()` tự nó là một async generator yield các sự kiện `SystemAPIErrorMessage` để UI có thể hiển thị trạng thái retry. Các chiến lược retry:
+
+- **529 (quá tải)**: Chờ và thử lại, tùy chọn hạ cấp fast mode
+- **Model fallback**: Mô hình chính thất bại, thử fallback (ví dụ: Opus sang Sonnet)
+- **Hạ cấp thinking**: Tràn context window kích hoạt giảm thinking budget
+- **OAuth 401**: Làm mới token và thử lại một lần
+
+Mẫu generator có nghĩa là tiến trình retry ("Server overloaded, retrying in 5s...") xuất hiện như một phần tự nhiên của event stream, không phải là thông báo side-channel.
 
 ---
 
-## Looking Ahead
+## Áp Dụng Thực Tiễn
 
-The API layer sits at the foundation of everything that follows. Chapter 5 will show how the query loop uses the streaming response to drive tool execution -- including how tools begin executing before the model finishes its response. Chapter 6 will explain how the compaction system preserves cache efficiency when conversations approach the context limit. Chapter 7 will show how each agent thread gets its own message array and request chain.
+**Coi prompt caching là ràng buộc kiến trúc, không phải tính năng có thể bật/tắt.** Hầu hết các ứng dụng LLM "bật" caching. Claude Code coi nó là một ràng buộc thiết kế định hình thứ tự prompt, memoization section, header latching và quản lý cấu hình. Sự khác biệt giữa một prompt được cấu trúc tốt (cache hit trên 50K token) và một prompt được cấu trúc kém (xử lý lại toàn bộ mỗi lần) là đòn bẩy chi phí lớn nhất trong hệ thống.
 
-All of those systems inherit the constraints established here: cache stability as an architectural invariant, provider transparency through the client factory, and session-stable configuration through the latch system. The API layer does not just send requests -- it defines the rules by which every other system operates.
+**Sử dụng quy ước đặt tên DANGEROUS cho các lối thoát tốn kém.** Khi một codebase có một bất biến dễ vi phạm vô tình, việc đặt tên lối thoát với tiền tố nổi bật làm được ba điều: làm cho các vi phạm hiển thị trong code review, buộc phải có tài liệu (tham số lý do bắt buộc), và tạo ra ma sát tâm lý hướng về giá trị mặc định an toàn. Điều này tổng quát hóa ngoài caching sang bất kỳ thao tác nào có chi phí vô hình.
+
+**Xây dựng streaming với watchdog, không chỉ timeout.** Timeout request của SDK được thỏa mãn khi HTTP 200, nhưng response body có thể ngừng đến bất cứ lúc nào. Một `setTimeout` được reset trên mỗi chunk bắt được điều này. Dự phòng không streaming xử lý các chế độ lỗi proxy (HTTP 200 với nội dung không phải SSE, cắt ngắn giữa stream) phổ biến hơn bạn mong đợi trong môi trường doanh nghiệp.
+
+**Làm cho các chiến lược retry dựa trên yield, không phải exception.** Bằng cách làm cho wrapper retry là một async generator yield các sự kiện trạng thái, caller hiển thị tiến trình retry như một phần tự nhiên của event stream. Mẫu model fallback (Opus thất bại, thử Sonnet) đặc biệt hữu ích cho khả năng phục hồi sản xuất.
+
+**Tách biệt fast path khỏi full pipeline.** Không phải mọi API call đều cần tìm kiếm tool, tích hợp advisor, thinking budget, và cơ sở hạ tầng streaming. Hàm `queryHaiku()` của Claude Code cung cấp một đường dẫn đơn giản hóa cho các thao tác nội bộ (nén, phân loại) bỏ qua tất cả các mối quan tâm agentic. Một hàm riêng biệt với giao diện đơn giản hóa ngăn chặn sự rò rỉ độ phức tạp vô tình.
+
+---
+
+## Nhìn Về Phía Trước
+
+Tầng API nằm ở nền tảng của mọi thứ tiếp theo. Chapter 5 sẽ cho thấy cách query loop sử dụng streaming response để điều khiển việc thực thi tool -- bao gồm cả cách các tool bắt đầu thực thi trước khi mô hình hoàn thành phản hồi của nó. Chapter 6 sẽ giải thích cách hệ thống nén (compaction) bảo toàn hiệu quả cache khi các cuộc hội thoại tiếp cận giới hạn context. Chapter 7 sẽ cho thấy cách mỗi luồng agent nhận được mảng message và chuỗi request riêng của mình.
+
+Tất cả các hệ thống đó kế thừa các ràng buộc được thiết lập ở đây: tính ổn định cache như một bất biến kiến trúc, tính trong suốt của nhà cung cấp thông qua client factory, và cấu hình ổn định theo session thông qua hệ thống latch. Tầng API không chỉ gửi request -- nó định nghĩa các quy tắc mà mọi hệ thống khác hoạt động theo.

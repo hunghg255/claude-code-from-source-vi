@@ -1,36 +1,36 @@
-# Chapter 10: Tasks, Coordination, and Swarms
+# Chương 10: Task, Điều Phối, và Swarm
 
-## The Limits of a Single Thread
+## Giới Hạn Của Một Luồng Đơn
 
-Chapter 8 showed how to create a sub-agent -- the fifteen-step lifecycle that builds an isolated execution context from an agent definition. Chapter 9 showed how to make parallel spawns economical through prompt cache exploitation. But creating agents and managing agents are different problems. This chapter addresses the second.
+Chương 8 đã trình bày cách tạo một sub-agent -- vòng đời 15 bước để xây dựng một ngữ cảnh thực thi độc lập từ một định nghĩa agent. Chương 9 đã trình bày cách làm cho các lần spawn song song trở nên kinh tế thông qua việc khai thác prompt cache. Nhưng tạo agent và quản lý agent là hai vấn đề khác nhau. Chương này giải quyết vấn đề thứ hai.
 
-A single agent loop -- one model, one conversation, one tool at a time -- can accomplish a remarkable amount of work. It can read files, edit code, run tests, search the web, and reason about complex problems. But it hits a ceiling.
+Một agent loop đơn -- một model, một cuộc hội thoại, một tool tại một thời điểm -- có thể hoàn thành một lượng công việc đáng kể. Nó có thể đọc file, chỉnh sửa code, chạy test, tìm kiếm web, và lý luận về các vấn đề phức tạp. Nhưng nó có giới hạn.
 
-The ceiling is not intelligence. It is parallelism and scope. A developer working on a large refactoring needs to update 40 files, run tests after each batch, and verify nothing broke. A codebase migration touches frontend, backend, and database layers simultaneously. A thorough code review reads dozens of files while running the test suite in the background. These are not harder problems -- they are wider ones. They require the ability to do multiple things at once, to delegate work to specialists, and to coordinate the results.
+Giới hạn đó không phải là về trí tuệ. Đó là về tính song song (parallelism) và phạm vi (scope). Một lập trình viên đang thực hiện tái cấu trúc lớn cần cập nhật 40 file, chạy test sau mỗi batch, và xác minh không có gì bị hỏng. Một cuộc di chuyển codebase đụng đến frontend, backend, và tầng database cùng lúc. Một review code kỹ lưỡng đọc hàng chục file trong khi chạy bộ test ở nền. Đây không phải là những vấn đề khó hơn -- chúng rộng hơn. Chúng đòi hỏi khả năng làm nhiều việc cùng lúc, ủy quyền công việc cho các chuyên gia, và điều phối các kết quả.
 
-Claude Code's answer to this problem is not one mechanism but a layered stack of orchestration patterns, each suited to a different shape of work. Background tasks for fire-and-forget commands. Coordinator mode for manager-worker hierarchies. Swarm teams for peer-to-peer collaboration. And a unified communication protocol that ties them all together.
+Câu trả lời của Claude Code cho vấn đề này không phải là một cơ chế mà là một tập hợp các pattern điều phối (orchestration patterns) theo lớp, mỗi pattern phù hợp với một hình dạng công việc khác nhau. Background task cho các lệnh fire-and-forget. Coordinator mode cho kiến trúc quản lý-nhân viên. Swarm team cho cộng tác ngang hàng (peer-to-peer). Và một giao thức truyền thông thống nhất kết nối tất cả lại với nhau.
 
-The orchestration layer spans approximately 40 files across `tools/AgentTool/`, `tasks/`, `coordinator/`, `tools/SendMessageTool/`, and `utils/swarm/`. Despite this breadth, the design is anchored by a single state machine that all patterns share. Understanding that state machine -- the `Task` abstraction in `Task.ts` -- is the prerequisite for understanding everything else.
+Tầng điều phối trải rộng khoảng 40 file trong `tools/AgentTool/`, `tasks/`, `coordinator/`, `tools/SendMessageTool/`, và `utils/swarm/`. Mặc dù rộng như vậy, thiết kế được neo vào một state machine duy nhất mà tất cả các pattern đều chia sẻ. Hiểu state machine đó -- trừu tượng hóa `Task` trong `Task.ts` -- là điều kiện tiên quyết để hiểu mọi thứ khác.
 
-This chapter traces the full stack, from the foundational task state machine up through the most sophisticated multi-agent topologies.
+Chương này truy vết toàn bộ stack, từ nền tảng task state machine lên đến các topology đa agent phức tạp nhất.
 
 ---
 
-## The Task State Machine
+## Task State Machine
 
-Every background operation in Claude Code -- a shell command, a sub-agent, a remote session, a workflow script -- is tracked as a *task*. The task abstraction lives in `Task.ts` and provides the unified state model that the rest of the orchestration layer builds on.
+Mọi thao tác nền trong Claude Code -- một lệnh shell, một sub-agent, một phiên remote, một workflow script -- đều được theo dõi như một *task*. Trừu tượng hóa task nằm trong `Task.ts` và cung cấp mô hình trạng thái thống nhất mà phần còn lại của tầng điều phối xây dựng trên đó.
 
-### Seven Types
+### Bảy Loại Task
 
-The system defines seven task types, each representing a different execution model:
+Hệ thống định nghĩa bảy loại task, mỗi loại đại diện cho một mô hình thực thi khác nhau:
 
-The seven task types are: `local_bash` (background shell commands), `local_agent` (background sub-agents), `remote_agent` (remote sessions), `in_process_teammate` (swarm teammates), `local_workflow` (workflow script executions), `monitor_mcp` (MCP server monitors), and `dream` (speculative background thinking).
+Bảy loại task là: `local_bash` (lệnh shell nền), `local_agent` (sub-agent nền), `remote_agent` (phiên remote), `in_process_teammate` (teammate trong swarm), `local_workflow` (thực thi workflow script), `monitor_mcp` (giám sát MCP server), và `dream` (suy nghĩ nền đầu cơ).
 
-`local_bash` and `local_agent` are the workhorses -- background shell commands and background sub-agents, respectively. `in_process_teammate` is the swarm primitive. `remote_agent` bridges to remote Claude Code Runtime environments. `local_workflow` runs multi-step scripts. `monitor_mcp` watches MCP server health. `dream` is the most unusual -- a background task that lets the agent think speculatively while waiting for user input.
+`local_bash` và `local_agent` là những workhorse -- lần lượt là lệnh shell nền và sub-agent nền. `in_process_teammate` là primitive (nguyên tố) của swarm. `remote_agent` kết nối đến các môi trường Claude Code Runtime từ xa. `local_workflow` chạy các script đa bước. `monitor_mcp` giám sát sức khỏe MCP server. `dream` là loại bất thường nhất -- một task nền để agent suy nghĩ đầu cơ trong khi chờ input từ người dùng.
 
-Each type gets a single-character ID prefix for instant visual identification:
+Mỗi loại có một tiền tố một ký tự ID để nhận dạng trực quan ngay lập tức:
 
-| Type | Prefix | Example ID |
+| Loại | Tiền tố | Ví dụ ID |
 |------|--------|------------|
 | `local_bash` | `b` | `b4k2m8x1` |
 | `local_agent` | `a` | `a7j3n9p2` |
@@ -40,23 +40,23 @@ Each type gets a single-character ID prefix for instant visual identification:
 | `monitor_mcp` | `m` | `m2g7k1z8` |
 | `dream` | `d` | `d5b4n3r6` |
 
-Task IDs use a single-character prefix (a for agents, b for bash, t for teammates, etc.) followed by 8 random alphanumeric characters drawn from a case-insensitive-safe alphabet (digits plus lowercase letters). This yields approximately 2.8 trillion combinations -- enough to resist brute-force symlink attacks against the task output files on disk.
+Task ID sử dụng tiền tố một ký tự (a cho agent, b cho bash, t cho teammate, v.v.) theo sau là 8 ký tự chữ-số ngẫu nhiên từ bảng chữ cái an toàn không phân biệt hoa thường (chữ số cộng với chữ thường). Điều này tạo ra khoảng 2,8 nghìn tỷ tổ hợp -- đủ để chống lại các cuộc tấn công symlink brute-force vào các file đầu ra task trên đĩa.
 
-When you see `a7j3n9p2` in a log line, you know immediately it is a background agent. When you see `b4k2m8x1`, a shell command. The prefix is a micro-optimization for human readers, but in a system that can have dozens of concurrent tasks, it matters.
+Khi bạn thấy `a7j3n9p2` trong một dòng log, bạn biết ngay đó là một background agent. Khi thấy `b4k2m8x1`, là một lệnh shell. Tiền tố là một tối ưu vi mô cho người đọc, nhưng trong một hệ thống có thể có hàng chục task đồng thời, nó rất quan trọng.
 
-### Five Statuses
+### Năm Trạng Thái
 
-The lifecycle is a simple directed graph with no cycles:
+Vòng đời là một đồ thị có hướng đơn giản không có chu trình:
 
 ```mermaid
 stateDiagram-v2
-    pending --> running: execution starts
-    running --> completed: normal finish
-    running --> failed: error
-    running --> killed: abort / user stop
+    pending --> running: bắt đầu thực thi
+    running --> completed: kết thúc bình thường
+    running --> failed: lỗi
+    running --> killed: hủy / người dùng dừng
 ```
 
-`pending` is the brief state between registration and first execution. `running` means the task is actively doing work. The three terminal states are `completed` (success), `failed` (error), and `killed` (explicitly stopped by the user, the coordinator, or an abort signal). A helper function guards against interacting with dead tasks:
+`pending` là trạng thái ngắn giữa khi đăng ký và lần thực thi đầu tiên. `running` có nghĩa là task đang tích cực thực hiện công việc. Ba trạng thái kết thúc là `completed` (thành công), `failed` (lỗi), và `killed` (bị dừng rõ ràng bởi người dùng, coordinator, hoặc tín hiệu hủy). Một hàm trợ giúp bảo vệ chống tương tác với các task đã kết thúc:
 
 ```typescript
 export function isTerminalTaskStatus(status: TaskStatus): boolean {
@@ -64,33 +64,33 @@ export function isTerminalTaskStatus(status: TaskStatus): boolean {
 }
 ```
 
-This function appears everywhere -- in message injection guards, eviction logic, orphan cleanup, and the SendMessage routing that decides whether to queue a message or resume a dead agent.
+Hàm này xuất hiện ở khắp nơi -- trong các guard kiểm tra message injection, logic eviction, dọn dẹp orphan, và routing SendMessage quyết định liệu có nên xếp hàng một message hay resume một agent đã chết.
 
-### The Base State
+### Trạng Thái Cơ Sở
 
-Every task state extends `TaskStateBase`, which carries the fields that all seven types share:
+Mọi trạng thái task đều mở rộng `TaskStateBase`, mang các trường mà tất cả bảy loại đều chia sẻ:
 
 ```typescript
 export type TaskStateBase = {
-  id: string              // Prefixed random ID
+  id: string              // ID ngẫu nhiên có tiền tố
   type: TaskType          // Discriminator
-  status: TaskStatus      // Current lifecycle position
-  description: string     // Human-readable summary
-  toolUseId?: string      // The tool_use block that spawned this task
-  startTime: number       // Creation timestamp
-  endTime?: number        // Terminal-state timestamp
-  totalPausedMs?: number  // Accumulated pause time
-  outputFile: string      // Disk path for streaming output
-  outputOffset: number    // Read cursor for incremental output
-  notified: boolean       // Whether completion was reported to parent
+  status: TaskStatus      // Vị trí vòng đời hiện tại
+  description: string     // Tóm tắt có thể đọc được bởi người
+  toolUseId?: string      // Khối tool_use đã tạo ra task này
+  startTime: number       // Timestamp tạo ra
+  endTime?: number        // Timestamp trạng thái kết thúc
+  totalPausedMs?: number  // Thời gian tạm dừng tích lũy
+  outputFile: string      // Đường dẫn đĩa cho đầu ra streaming
+  outputOffset: number    // Con trỏ đọc cho đầu ra tăng dần
+  notified: boolean       // Liệu việc hoàn thành đã được báo cáo cho parent chưa
 }
 ```
 
-Two fields deserve attention. `outputFile` is the bridge between async execution and the parent's conversation -- every task writes its output to a file on disk, and the parent can read it incrementally via `outputOffset`. `notified` prevents duplicate completion messages; once the parent has been told a task finished, the flag flips to `true` and the notification is never sent again. Without this guard, a task that completes between two consecutive polls of the notification queue would generate duplicate notifications, confusing the model into thinking two tasks finished when only one did.
+Hai trường đáng chú ý. `outputFile` là cầu nối giữa thực thi bất đồng bộ và cuộc hội thoại của parent -- mọi task ghi đầu ra của nó vào một file trên đĩa, và parent có thể đọc nó tăng dần thông qua `outputOffset`. `notified` ngăn chặn các thông báo trùng lặp; một khi parent đã được thông báo rằng một task đã hoàn thành, cờ chuyển sang `true` và thông báo không bao giờ được gửi lại. Không có guard này, một task hoàn thành giữa hai lần polling liên tiếp của hàng đợi thông báo sẽ tạo ra các thông báo trùng lặp, khiến model nghĩ rằng hai task đã hoàn thành khi chỉ có một.
 
-### The Agent Task State
+### Trạng Thái Agent Task
 
-`LocalAgentTaskState` is the most complex variant, carrying everything needed to manage a background sub-agent's full lifecycle:
+`LocalAgentTaskState` là biến thể phức tạp nhất, mang mọi thứ cần thiết để quản lý vòng đời đầy đủ của một background sub-agent:
 
 ```typescript
 export type LocalAgentTaskState = TaskStateBase & {
@@ -101,25 +101,25 @@ export type LocalAgentTaskState = TaskStateBase & {
   agentType: string
   model?: string
   abortController?: AbortController
-  pendingMessages: string[]       // Queued via SendMessage
-  isBackgrounded: boolean         // Was this originally a foreground agent?
-  retain: boolean                 // UI is holding this task
-  diskLoaded: boolean             // Sidechain transcript loaded
-  evictAfter?: number             // GC deadline
+  pendingMessages: string[]       // Xếp hàng qua SendMessage
+  isBackgrounded: boolean         // Task này ban đầu có phải là foreground agent không?
+  retain: boolean                 // UI đang giữ task này
+  diskLoaded: boolean             // Transcript sidechain đã được tải
+  evictAfter?: number             // Thời hạn GC
   progress?: AgentProgress
   lastReportedToolCount: number
   lastReportedTokenCount: number
-  // ... additional lifecycle fields
+  // ... các trường vòng đời bổ sung
 }
 ```
 
-Three fields reveal important design decisions. `pendingMessages` is the inbox -- when `SendMessage` targets a running agent, the message is queued here rather than injected immediately. Messages are drained at tool-round boundaries, which preserves the agent's turn structure. `isBackgrounded` distinguishes agents that were born async from those that started as foreground sync agents and were later backgrounded by the user pressing a key. `evictAfter` is a garbage collection mechanism: non-retained completed tasks get a grace period before their state is purged from memory.
+Ba trường tiết lộ các quyết định thiết kế quan trọng. `pendingMessages` là hộp thư đến -- khi `SendMessage` nhắm vào một agent đang chạy, message được xếp hàng ở đây thay vì inject ngay lập tức. Messages được drain tại các ranh giới tool-round, điều này bảo toàn cấu trúc lượt của agent. `isBackgrounded` phân biệt các agent được sinh ra bất đồng bộ với những agent bắt đầu là foreground sync agent và sau đó được người dùng chuyển sang nền bằng cách nhấn một phím. `evictAfter` là một cơ chế thu gom rác: các task đã hoàn thành không được giữ lại có một khoảng thời gian ân hạn trước khi trạng thái của chúng bị xóa khỏi bộ nhớ.
 
-All task states are stored in `AppState.tasks` as a `Record<string, TaskState>`, keyed by the prefixed ID. This is a flat map, not a tree -- the system does not model parent-child relationships in the state store. The parent-child relationship is implicit in the conversation flow: the parent holds the `toolUseId` that spawned the child.
+Tất cả trạng thái task được lưu trong `AppState.tasks` như một `Record<string, TaskState>`, được đánh khóa bởi ID có tiền tố. Đây là một bản đồ phẳng, không phải cây -- hệ thống không mô hình hóa mối quan hệ parent-child trong bộ lưu trữ trạng thái. Mối quan hệ parent-child là ngầm định trong luồng hội thoại: parent giữ `toolUseId` đã spawn child.
 
-### The Task Registry
+### Task Registry
 
-Each task type is backed by a `Task` object with a minimal interface:
+Mỗi loại task được hỗ trợ bởi một đối tượng `Task` với một interface tối thiểu:
 
 ```typescript
 export type Task = {
@@ -129,7 +129,7 @@ export type Task = {
 }
 ```
 
-The registry collects all task implementations:
+Registry thu thập tất cả các triển khai task:
 
 ```typescript
 export function getAllTasks(): Task[] {
@@ -144,19 +144,19 @@ export function getAllTasks(): Task[] {
 }
 ```
 
-Notice the conditional inclusion -- `LocalWorkflowTask` and `MonitorMcpTask` are feature-gated and may not exist at runtime. The `Task` interface is deliberately minimal. Earlier iterations included `spawn()` and `render()` methods, but these were removed when it became clear that spawning and rendering were never called polymorphically. Each task type has its own spawn logic, its own state management, and its own rendering. The only operation that genuinely needs to dispatch by type is `kill()`, and so that is all the interface requires.
+Chú ý việc đưa vào có điều kiện -- `LocalWorkflowTask` và `MonitorMcpTask` được feature-gated và có thể không tồn tại lúc runtime. Interface `Task` được cố ý tối thiểu. Các lần lặp trước bao gồm các phương thức `spawn()` và `render()`, nhưng chúng đã bị loại bỏ khi trở nên rõ ràng rằng spawn và render không bao giờ được gọi đa hình. Mỗi loại task có logic spawn riêng, quản lý trạng thái riêng, và rendering riêng. Thao tác duy nhất thực sự cần dispatch theo loại là `kill()`, và đó là tất cả những gì interface yêu cầu.
 
-This is an example of interface evolution through subtraction. The initial design imagined that all task types would share a common lifecycle interface. In practice, the types diverged enough that the shared interface became a fiction -- `spawn()` for a shell command and `spawn()` for an in-process teammate have almost nothing in common. Rather than maintain a leaky abstraction, the team removed everything except the one method that actually benefits from polymorphism.
+Đây là ví dụ về sự tiến hóa interface thông qua phép trừ. Thiết kế ban đầu tưởng tượng rằng tất cả các loại task sẽ chia sẻ một interface vòng đời chung. Trong thực tế, các loại đã phân kỳ đủ để interface chung trở thành một điều hư cấu -- `spawn()` cho một lệnh shell và `spawn()` cho một in-process teammate hầu như không có gì chung. Thay vì duy trì một trừu tượng bị rò rỉ, team đã loại bỏ mọi thứ trừ phương thức duy nhất thực sự được hưởng lợi từ đa hình.
 
 ---
 
-## Communication Patterns
+## Các Pattern Truyền Thông
 
-A task that runs in the background is only useful if the parent can observe its progress and receive its results. Claude Code supports three communication channels, each optimized for a different access pattern.
+Một task chạy ở nền chỉ hữu ích nếu parent có thể quan sát tiến trình và nhận kết quả của nó. Claude Code hỗ trợ ba kênh truyền thông, mỗi kênh được tối ưu hóa cho một pattern truy cập khác nhau.
 
-### Foreground: The Generator Chain
+### Foreground: Generator Chain
 
-When an agent runs synchronously, the parent iterates its `runAgent()` async generator directly, yielding each message back up the call stack. The interesting mechanism here is the background escape hatch -- the sync loop races between "next message from agent" and "background signal":
+Khi một agent chạy đồng bộ, parent lặp qua async generator `runAgent()` của nó trực tiếp, yield từng message trở lại lên call stack. Cơ chế thú vị ở đây là background escape hatch -- vòng lặp đồng bộ đua giữa "message tiếp theo từ agent" và "tín hiệu background":
 
 ```typescript
 const agentIterator = runAgent({ ...params })[Symbol.asyncIterator]()
@@ -168,7 +168,7 @@ while (true) {
     : { type: 'message', result: await nextMessagePromise }
 
   if (raceResult.type === 'background') {
-    // User triggered backgrounding -- transition to async
+    // Người dùng kích hoạt backgrounding -- chuyển sang async
     await agentIterator.return(undefined)
     void runAgent({ ...params, isAsync: true })
     return { data: { status: 'async_launched' } }
@@ -178,15 +178,15 @@ while (true) {
 }
 ```
 
-If the user decides mid-execution that a sync agent should become a background task, the foreground iterator is cleanly returned (triggering its `finally` block for resource cleanup), and the agent is re-spawned as an async task with the same ID. The transition is seamless -- no work is lost, and the agent continues from where it left off with an async abort controller that is unlinked from the parent's ESC key.
+Nếu người dùng quyết định giữa chừng thực thi rằng một sync agent nên trở thành background task, foreground iterator được trả về sạch sẽ (kích hoạt khối `finally` của nó để dọn dẹp tài nguyên), và agent được spawn lại như một async task với cùng ID. Sự chuyển đổi là liền mạch -- không có công việc nào bị mất, và agent tiếp tục từ nơi nó đã dừng với một async abort controller không được liên kết với phím ESC của parent.
 
-This is a genuinely difficult state transition to get right. The foreground agent shares the parent's abort controller (ESC kills both). The background agent needs its own controller (ESC should not kill it). The agent's messages need to transfer from the foreground generator stream to the background notification system. The task state needs to flip `isBackgrounded` so the UI knows to show it in the background panel. And all of this must happen atomically -- no messages lost in the transition, no zombie iterators left running. The `Promise.race` between the next message and the background signal is the mechanism that makes this possible.
+Đây là một chuyển đổi trạng thái thực sự khó để thực hiện đúng. Foreground agent chia sẻ abort controller của parent (ESC giết cả hai). Background agent cần controller riêng (ESC không nên giết nó). Các message của agent cần chuyển từ foreground generator stream sang hệ thống thông báo nền. Trạng thái task cần chuyển `isBackgrounded` để UI biết hiển thị nó trong panel nền. Và tất cả điều này phải xảy ra nguyên tử -- không mất message nào trong quá trình chuyển đổi, không có zombie iterator nào bị bỏ lại đang chạy. `Promise.race` giữa message tiếp theo và tín hiệu background là cơ chế làm cho điều này có thể.
 
-### Background: Three Channels
+### Background: Ba Kênh
 
-Background agents communicate through disk, notifications, and queued messages.
+Background agent giao tiếp qua đĩa, thông báo, và message xếp hàng.
 
-**Disk output files.** Every task writes to an `outputFile` path -- a symlink to the agent's transcript in JSONL format. The parent (or any observer) can read this file incrementally using `outputOffset`, which tracks how far into the file has been consumed. The `TaskOutputTool` exposes this to the model:
+**File đầu ra trên đĩa.** Mọi task ghi vào đường dẫn `outputFile` -- một symlink đến transcript của agent ở định dạng JSONL. Parent (hoặc bất kỳ observer nào) có thể đọc file này tăng dần bằng `outputOffset`, theo dõi đến đâu trong file đã được tiêu thụ. `TaskOutputTool` hiển thị điều này cho model:
 
 ```typescript
 inputSchema = z.strictObject({
@@ -196,9 +196,9 @@ inputSchema = z.strictObject({
 })
 ```
 
-When `block: true`, the tool polls until the task reaches a terminal state or the timeout expires. This is the primary mechanism for a coordinator that spawns a worker and waits for its result.
+Khi `block: true`, tool thăm dò cho đến khi task đạt trạng thái kết thúc hoặc hết thời gian chờ. Đây là cơ chế chính cho một coordinator spawn một worker và chờ kết quả của nó.
 
-**Task notifications.** When a background agent completes, the system generates an XML notification and enqueues it for delivery into the parent's conversation:
+**Thông báo task.** Khi một background agent hoàn thành, hệ thống tạo ra một thông báo XML và xếp hàng để gửi vào cuộc hội thoại của parent:
 
 ```xml
 <task-notification>
@@ -206,8 +206,8 @@ When `block: true`, the tool polls until the task reaches a terminal state or th
   <tool-use-id>toolu_abc123</tool-use-id>
   <output-file>/path/to/output</output-file>
   <status>completed</status>
-  <summary>Agent "Investigate auth bug" completed</summary>
-  <result>Found null pointer in src/auth/validate.ts:42...</result>
+  <summary>Agent "Investigate auth bug" đã hoàn thành</summary>
+  <result>Tìm thấy null pointer trong src/auth/validate.ts:42...</result>
   <usage>
     <total_tokens>15000</total_tokens>
     <tool_uses>8</tool_uses>
@@ -216,55 +216,55 @@ When `block: true`, the tool polls until the task reaches a terminal state or th
 </task-notification>
 ```
 
-The notification is injected as a user-role message in the parent's conversation, which means the model sees it in its normal message flow. It does not need a special tool to check for completions -- they arrive as context. The `notified` flag on the task state prevents duplicate delivery.
+Thông báo được inject như một message có vai trò user trong cuộc hội thoại của parent, nghĩa là model thấy nó trong luồng message bình thường. Nó không cần một tool đặc biệt để kiểm tra các hoàn thành -- chúng đến như ngữ cảnh. Cờ `notified` trên trạng thái task ngăn chặn việc gửi trùng lặp.
 
-**Command queue.** The `pendingMessages` array on `LocalAgentTaskState` is the third channel. When `SendMessage` targets a running agent, the message is queued:
+**Hàng đợi lệnh.** Mảng `pendingMessages` trên `LocalAgentTaskState` là kênh thứ ba. Khi `SendMessage` nhắm vào một agent đang chạy, message được xếp hàng:
 
 ```typescript
 if (isLocalAgentTask(task) && task.status === 'running') {
   queuePendingMessage(agentId, input.message, setAppState)
-  return { data: { success: true, message: 'Message queued...' } }
+  return { data: { success: true, message: 'Message đã được xếp hàng...' } }
 }
 ```
 
-These messages are drained at tool-round boundaries by `drainPendingMessages()` and injected as user messages into the agent's conversation. This is a crucial design choice -- messages arrive between tool rounds, not mid-execution. The agent finishes its current thought, then receives the new information. No race conditions, no corrupted state.
+Các message này được drain tại các ranh giới tool-round bởi `drainPendingMessages()` và inject như các user message vào cuộc hội thoại của agent. Đây là một lựa chọn thiết kế quan trọng -- các message đến giữa các tool-round, không phải giữa chừng thực thi. Agent hoàn thành suy nghĩ hiện tại của nó, sau đó nhận thông tin mới. Không có race condition, không có trạng thái bị hỏng.
 
-### Progress Tracking
+### Theo Dõi Tiến Trình
 
-The `ProgressTracker` provides real-time visibility into agent activity:
+`ProgressTracker` cung cấp khả năng hiển thị thời gian thực về hoạt động của agent:
 
 ```typescript
 export type ProgressTracker = {
   toolUseCount: number
-  latestInputTokens: number        // Cumulative (latest value, not sum)
-  cumulativeOutputTokens: number   // Summed across turns
-  recentActivities: ToolActivity[] // Last 5 tool uses
+  latestInputTokens: number        // Tích lũy (giá trị mới nhất, không phải tổng)
+  cumulativeOutputTokens: number   // Tổng qua các lượt
+  recentActivities: ToolActivity[] // 5 lần sử dụng tool gần nhất
 }
 ```
 
-The distinction between input and output token tracking is deliberate and reflects a subtlety of the API's billing model. Input tokens are cumulative per API call because the full conversation is re-sent each time -- the 15th turn includes all 14 previous turns, so the input token count reported by the API already reflects the total. Keeping the latest value is the correct aggregation. Output tokens are per-turn -- the model generates new tokens each time -- so summing is the correct aggregation. Getting this wrong would either dramatically overcount (summing cumulative input tokens) or dramatically undercount (keeping only the latest output tokens).
+Sự phân biệt giữa theo dõi input và output token là có chủ đích và phản ánh một sự tinh tế của mô hình thanh toán API. Input token là tích lũy theo mỗi API call vì toàn bộ cuộc hội thoại được gửi lại mỗi lần -- lượt thứ 15 bao gồm tất cả 14 lượt trước, vì vậy số lượng input token được API báo cáo đã phản ánh tổng số. Giữ giá trị mới nhất là tổng hợp đúng. Output token là theo từng lượt -- model tạo ra token mới mỗi lần -- vì vậy tổng hợp là tổng hợp đúng. Làm sai điều này sẽ tính quá nhiều một cách ngoạn mục (tổng hợp input token tích lũy) hoặc tính quá ít một cách ngoạn mục (chỉ giữ output token mới nhất).
 
-The `recentActivities` array (capped at 5 entries) provides a human-readable stream of what the agent is doing: "Read src/auth/validate.ts", "Bash: npm test", "Edit src/auth/validate.ts". This appears in the VS Code subagent panel and the terminal's background task indicator, giving users visibility into agent work without requiring them to read full transcripts.
+Mảng `recentActivities` (giới hạn ở 5 mục) cung cấp một luồng có thể đọc được của những gì agent đang làm: "Đọc src/auth/validate.ts", "Bash: npm test", "Chỉnh sửa src/auth/validate.ts". Điều này xuất hiện trong panel VS Code subagent và chỉ báo background task của terminal, cung cấp cho người dùng khả năng hiển thị về công việc của agent mà không yêu cầu họ đọc transcript đầy đủ.
 
-For background agents, progress is written to `AppState` via `updateAsyncAgentProgress()` and emitted as SDK events via `emitTaskProgress()`. The VS Code subagent panel consumes these events to render live progress bars, tool counts, and activity streams. The progress tracking is not just cosmetic -- it is the primary feedback mechanism that tells users whether a background agent is making progress or stuck in a loop.
+Đối với background agent, tiến trình được ghi vào `AppState` thông qua `updateAsyncAgentProgress()` và phát ra như SDK event thông qua `emitTaskProgress()`. Panel VS Code subagent tiêu thụ các event này để render các thanh tiến trình trực tiếp, số lượng tool, và luồng hoạt động. Theo dõi tiến trình không chỉ là trang trí -- đó là cơ chế phản hồi chính cho người dùng biết liệu một background agent có đang tiến triển hay bị kẹt trong vòng lặp.
 
 ---
 
 ## Coordinator Mode
 
-Coordinator mode transforms Claude Code from a single agent with background helpers into a true manager-worker architecture. It is the most opinionated orchestration pattern in the system, and its design reveals deep thinking about how LLMs should and should not delegate work.
+Coordinator mode biến đổi Claude Code từ một agent đơn với các helper nền thành một kiến trúc quản lý-nhân viên thực sự. Đây là pattern điều phối có ý kiến nhất trong hệ thống, và thiết kế của nó tiết lộ suy nghĩ sâu sắc về cách LLM nên và không nên ủy quyền công việc.
 
-### The Problem Coordinator Mode Solves
+### Vấn Đề Coordinator Mode Giải Quyết
 
-The standard agent loop has a single conversation and a single context window. When it spawns a background agent, the background agent runs independently and reports results via task notifications. This works well for simple delegation -- "run the tests while I keep editing" -- but breaks down for complex multi-step workflows.
+Agent loop tiêu chuẩn có một cuộc hội thoại và một context window. Khi nó spawn một background agent, background agent chạy độc lập và báo cáo kết quả thông qua task notification. Điều này hoạt động tốt cho việc ủy quyền đơn giản -- "chạy test trong khi tôi tiếp tục chỉnh sửa" -- nhưng bị hỏng đối với các workflow đa bước phức tạp.
 
-Consider a codebase migration. The agent needs to: (1) understand the current patterns across 200 files, (2) design the migration strategy, (3) apply changes to each file, and (4) verify nothing broke. Steps 1 and 3 benefit from parallelism. Step 2 requires synthesizing the results of step 1. Step 4 depends on step 3. A single agent doing this sequentially would spend most of its token budget re-reading files. Multiple background agents doing this without coordination would produce inconsistent changes.
+Hãy xem xét một cuộc di chuyển codebase. Agent cần: (1) hiểu các pattern hiện tại trên 200 file, (2) thiết kế chiến lược di chuyển, (3) áp dụng các thay đổi cho mỗi file, và (4) xác minh không có gì bị hỏng. Bước 1 và 3 được hưởng lợi từ tính song song. Bước 2 yêu cầu tổng hợp kết quả của bước 1. Bước 4 phụ thuộc vào bước 3. Một agent đơn thực hiện tuần tự điều này sẽ dành hầu hết ngân sách token của nó để đọc lại các file. Nhiều background agent thực hiện điều này mà không có sự điều phối sẽ tạo ra các thay đổi không nhất quán.
 
-Coordinator mode solves this by splitting the "thinking" agent from the "doing" agents. The coordinator handles steps 1 and 2 (dispatching research workers, then synthesizing). Workers handle steps 3 and 4 (applying changes, running tests). The coordinator sees the full picture; workers see their specific task.
+Coordinator mode giải quyết vấn đề này bằng cách tách agent "suy nghĩ" khỏi các agent "thực hiện". Coordinator xử lý bước 1 và 2 (điều phối các worker nghiên cứu, sau đó tổng hợp). Worker xử lý bước 3 và 4 (áp dụng thay đổi, chạy test). Coordinator thấy toàn bộ bức tranh; worker thấy nhiệm vụ cụ thể của họ.
 
-### Activation
+### Kích Hoạt
 
-A single environment variable flips the switch:
+Một biến môi trường duy nhất bật chế độ này:
 
 ```typescript
 export function isCoordinatorMode(): boolean {
@@ -275,19 +275,19 @@ export function isCoordinatorMode(): boolean {
 }
 ```
 
-On session resume, `matchSessionMode()` checks whether the resumed session's stored mode matches the current environment. If they diverge, the environment variable is flipped to match. This prevents the confusing scenario where a coordinator session resumes as a regular agent (losing awareness of its workers) or a regular session resumes as a coordinator (losing access to its tools). The session's mode is the source of truth; the environment variable is the runtime signal.
+Khi resume phiên, `matchSessionMode()` kiểm tra liệu mode đã lưu của phiên được resume có khớp với môi trường hiện tại không. Nếu chúng khác nhau, biến môi trường được lật để khớp. Điều này ngăn chặn tình huống khó hiểu khi một phiên coordinator resume như một agent thông thường (mất nhận thức về các worker của nó) hoặc một phiên thông thường resume như một coordinator (mất quyền truy cập vào các tool của nó). Mode của phiên là nguồn sự thật; biến môi trường là tín hiệu runtime.
 
-### Tool Restrictions
+### Hạn Chế Tool
 
-The coordinator's power comes not from having more tools, but from having fewer. In coordinator mode, the coordinator agent gets exactly three tools:
+Sức mạnh của coordinator không đến từ việc có nhiều tool hơn, mà từ việc có ít hơn. Trong coordinator mode, coordinator agent nhận chính xác ba tool:
 
-- **Agent** -- spawn workers
-- **SendMessage** -- communicate with existing workers
-- **TaskStop** -- terminate running workers
+- **Agent** -- spawn worker
+- **SendMessage** -- giao tiếp với các worker hiện có
+- **TaskStop** -- kết thúc các worker đang chạy
 
-That is it. No file reading. No code editing. No shell commands. The coordinator cannot directly touch the codebase. This restriction is not a limitation -- it is the core design principle. The coordinator's job is to think, plan, decompose, and synthesize. Workers do the work.
+Chỉ vậy thôi. Không đọc file. Không chỉnh sửa code. Không có lệnh shell. Coordinator không thể trực tiếp chạm vào codebase. Hạn chế này không phải là giới hạn -- đó là nguyên tắc thiết kế cốt lõi. Công việc của coordinator là suy nghĩ, lên kế hoạch, phân tách, và tổng hợp. Worker thực hiện công việc.
 
-Workers, conversely, get the full tool set minus internal coordination tools:
+Ngược lại, worker nhận đầy đủ bộ tool trừ các tool điều phối nội bộ:
 
 ```typescript
 const INTERNAL_WORKER_TOOLS = new Set([
@@ -298,78 +298,78 @@ const INTERNAL_WORKER_TOOLS = new Set([
 ])
 ```
 
-Workers cannot spawn their own sub-teams or send messages to peers. They report results through the normal task completion mechanism, and the coordinator synthesizes across them.
+Worker không thể spawn các sub-team riêng hoặc gửi message cho các đồng nghiệp. Chúng báo cáo kết quả thông qua cơ chế hoàn thành task bình thường, và coordinator tổng hợp trên chúng.
 
-### The 370-Line System Prompt
+### System Prompt 370 Dòng
 
-The coordinator system prompt is, line for line, the most instructive document in the codebase about how to use LLMs for orchestration. It runs approximately 370 lines and encodes hard-won lessons about delegation patterns. The key teachings:
+System prompt của coordinator là tài liệu có nhiều thông tin nhất trong codebase về cách sử dụng LLM cho orchestration, tính theo từng dòng. Nó chạy khoảng 370 dòng và mã hóa các bài học khó học về các pattern ủy quyền. Các dạy học chính:
 
-**"Never delegate understanding."** This is the central thesis. The coordinator must synthesize research findings into specific prompts with file paths, line numbers, and exact changes. The prompt explicitly calls out anti-patterns like "based on your findings, fix the bug" -- a prompt that delegates *comprehension* to the worker, forcing it to re-derive context the coordinator already has. The correct pattern is: "In `src/auth/validate.ts` at line 42, the `userId` parameter can be null when called from the OAuth flow. Add a null check that returns a 401 response."
+**"Không bao giờ ủy quyền sự hiểu biết."** Đây là luận điểm trung tâm. Coordinator phải tổng hợp các phát hiện nghiên cứu thành các prompt cụ thể với đường dẫn file, số dòng, và các thay đổi chính xác. Prompt rõ ràng chỉ ra các anti-pattern như "dựa trên phát hiện của bạn, sửa bug" -- một prompt ủy quyền *sự hiểu biết* cho worker, buộc nó phải rút ra lại ngữ cảnh mà coordinator đã có. Pattern đúng là: "Trong `src/auth/validate.ts` tại dòng 42, tham số `userId` có thể là null khi được gọi từ OAuth flow. Thêm kiểm tra null trả về phản hồi 401."
 
-**"Parallelism is your superpower."** The prompt establishes a clear concurrency model. Read-only tasks run freely in parallel -- research, exploration, file reading. Write-heavy tasks serialize per file set. The coordinator is expected to reason about which tasks can overlap and which must sequence. A good coordinator spawns five research workers simultaneously, waits for all of them, synthesizes, then spawns three implementation workers that touch disjoint file sets. A bad coordinator spawns one worker, waits, spawns the next, waits again -- serializing work that could have been parallel.
+**"Tính song song là siêu năng lực của bạn."** Prompt thiết lập một mô hình concurrency rõ ràng. Các task chỉ đọc chạy tự do song song -- nghiên cứu, khám phá, đọc file. Các task write-heavy tuần tự hóa theo từng file set. Coordinator được kỳ vọng lý luận về các task nào có thể chồng chéo và cái nào phải tuần tự. Một coordinator tốt spawn năm worker nghiên cứu đồng thời, chờ tất cả chúng, tổng hợp, sau đó spawn ba worker triển khai chạm vào các file set rời nhau. Một coordinator xấu spawn một worker, chờ, spawn cái tiếp theo, chờ lại -- tuần tự hóa công việc có thể đã song song.
 
-**Task workflow phases.** The prompt defines four phases:
+**Các giai đoạn workflow task.** Prompt định nghĩa bốn giai đoạn:
 
 ```mermaid
 graph LR
-    R[Research] -->|research results| S[Synthesis]
-    S -->|specific instructions| I[Implementation]
-    I -->|test results| V[Verification]
+    R[Nghiên cứu] -->|kết quả nghiên cứu| S[Tổng hợp]
+    S -->|hướng dẫn cụ thể| I[Triển khai]
+    I -->|kết quả test| V[Xác minh]
 
-    R -.- R1[3-5 workers in parallel\nread files, run tests]
-    S -.- S1[Coordinator only\nno workers spawned]
-    I -.- I1[Workers per file set\ndisjoint changes]
-    V -.- V1[Workers run tests\nverify changes]
+    R -.- R1[3-5 worker song song\nđọc file, chạy test]
+    S -.- S1[Chỉ coordinator\nkhông spawn worker]
+    I -.- I1[Worker theo file set\ncác thay đổi rời nhau]
+    V -.- V1[Worker chạy test\nxác minh thay đổi]
 ```
 
-1. **Research** -- workers explore the codebase in parallel, reading files, running tests, gathering information
-2. **Synthesis** -- the coordinator (not a worker) reads all research results and builds a unified understanding
-3. **Implementation** -- workers receive precise instructions derived from the synthesis
-4. **Verification** -- workers run tests and verify the changes
+1. **Nghiên cứu** -- worker khám phá codebase song song, đọc file, chạy test, thu thập thông tin
+2. **Tổng hợp** -- coordinator (không phải worker) đọc tất cả kết quả nghiên cứu và xây dựng sự hiểu biết thống nhất
+3. **Triển khai** -- worker nhận các hướng dẫn chính xác từ quá trình tổng hợp
+4. **Xác minh** -- worker chạy test và xác minh các thay đổi
 
-The coordinator should not skip phases. The most common failure mode is jumping from research directly to implementation without synthesis. When this happens, the coordinator delegates understanding to the implementation workers -- each one must re-derive context from scratch, leading to inconsistent changes and wasted tokens.
+Coordinator không nên bỏ qua các giai đoạn. Chế độ thất bại phổ biến nhất là nhảy từ nghiên cứu trực tiếp đến triển khai mà không có tổng hợp. Khi điều này xảy ra, coordinator ủy quyền sự hiểu biết cho các worker triển khai -- mỗi worker phải rút ra lại ngữ cảnh từ đầu, dẫn đến các thay đổi không nhất quán và lãng phí token.
 
-**The continue-vs-spawn decision.** When a worker finishes and the coordinator has follow-up work, should it send a message to the existing worker (via SendMessage) or spawn a fresh one (via Agent)? The decision is a function of context overlap:
+**Quyết định tiếp tục so với spawn.** Khi một worker hoàn thành và coordinator có công việc tiếp theo, nên gửi message cho worker hiện có (thông qua SendMessage) hay spawn một worker mới (thông qua Agent)? Quyết định là hàm của sự chồng chéo ngữ cảnh:
 
-- **High overlap, same files**: Continue. The worker already has the file contents in its context, understands the patterns, and can build on its previous work. Spawning fresh would force re-reading the same files and re-deriving the same understanding.
-- **Low overlap, different domain**: Spawn fresh. A worker that just investigated the authentication system carries 20,000 tokens of auth-specific context that is dead weight for a CSS refactoring task. Starting clean is cheaper.
-- **High overlap but the worker failed**: Spawn fresh with explicit guidance about what went wrong. Continuing a failed worker often means fighting against confused context. A fresh start with "the previous attempt failed because X, avoid Y" is more reliable.
-- **Follow-up requires the worker's output**: Continue, with the output included in the SendMessage. The worker does not need to re-derive its own results.
+- **Chồng chéo cao, cùng file**: Tiếp tục. Worker đã có nội dung file trong ngữ cảnh của nó, hiểu các pattern, và có thể xây dựng trên công việc trước đó của nó. Spawn mới sẽ buộc đọc lại cùng các file và rút ra lại cùng sự hiểu biết.
+- **Chồng chéo thấp, domain khác**: Spawn mới. Một worker vừa điều tra hệ thống xác thực mang 20.000 token của ngữ cảnh cụ thể auth là trọng lượng chết cho một task tái cấu trúc CSS. Bắt đầu sạch thì rẻ hơn.
+- **Chồng chéo cao nhưng worker thất bại**: Spawn mới với hướng dẫn rõ ràng về những gì đã sai. Tiếp tục một worker thất bại thường có nghĩa là chiến đấu chống lại ngữ cảnh bị lẫn lộn. Bắt đầu mới với "lần thử trước đã thất bại vì X, tránh Y" thì đáng tin cậy hơn.
+- **Tiếp theo yêu cầu đầu ra của worker**: Tiếp tục, với đầu ra được đưa vào SendMessage. Worker không cần rút ra lại kết quả của chính nó.
 
-**Worker prompt writing and anti-patterns.** The prompt teaches the coordinator how to write effective worker prompts and explicitly flags bad patterns:
+**Viết prompt worker và các anti-pattern.** Prompt dạy coordinator cách viết các prompt worker hiệu quả và đánh dấu rõ ràng các pattern xấu:
 
-Anti-pattern: *"Based on your research findings, implement the fix."* This delegates comprehension. The worker was not the one who did the research -- the coordinator read the research results.
+Anti-pattern: *"Dựa trên phát hiện nghiên cứu của bạn, hãy triển khai bản sửa lỗi."* Điều này ủy quyền sự hiểu biết. Worker không phải là người đã thực hiện nghiên cứu -- coordinator đã đọc các kết quả nghiên cứu.
 
-Anti-pattern: *"Fix the bug in the auth module."* No file paths, no line numbers, no description of the bug. The worker must search the entire codebase from scratch.
+Anti-pattern: *"Sửa bug trong module auth."* Không có đường dẫn file, không có số dòng, không mô tả bug. Worker phải tìm kiếm toàn bộ codebase từ đầu.
 
-Anti-pattern: *"Make the same change to all the other files."* Which files? What change? The coordinator knows; it should enumerate them.
+Anti-pattern: *"Thực hiện cùng thay đổi đó cho tất cả các file khác."* Những file nào? Thay đổi gì? Coordinator biết; nó nên liệt kê chúng.
 
-Good pattern: *"In `src/auth/validate.ts` at line 42, the `userId` parameter can be null when called from `src/oauth/callback.ts:89`. Add a null check: if `userId` is null, return `{ error: 'unauthorized', status: 401 }`. Then update the test in `src/auth/__tests__/validate.test.ts` to cover the null case."*
+Pattern tốt: *"Trong `src/auth/validate.ts` tại dòng 42, tham số `userId` có thể là null khi được gọi từ `src/oauth/callback.ts:89`. Thêm kiểm tra null: nếu `userId` là null, trả về `{ error: 'unauthorized', status: 401 }`. Sau đó cập nhật test trong `src/auth/__tests__/validate.test.ts` để bao quát trường hợp null."*
 
-The cost of writing a specific prompt is borne once, by the coordinator. The benefit -- a worker that executes correctly on the first try -- is enormous. Vague prompts create a false economy: the coordinator saves 30 seconds of prompt writing and the worker wastes 5 minutes of exploration.
+Chi phí viết một prompt cụ thể chỉ tốn một lần, bởi coordinator. Lợi ích -- một worker thực thi đúng trong lần thử đầu tiên -- là rất lớn. Các prompt mơ hồ tạo ra một nền kinh tế giả: coordinator tiết kiệm 30 giây viết prompt và worker lãng phí 5 phút khám phá.
 
 ### Worker Context
 
-The coordinator injects information about available tools into its own context, so the model knows what workers can do:
+Coordinator inject thông tin về các tool có sẵn vào ngữ cảnh của chính nó, để model biết worker có thể làm gì:
 
 ```typescript
 export function getCoordinatorUserContext(mcpClients, scratchpadDir?) {
   return {
-    workerToolsContext: `Workers spawned via Agent have access to: ${workerTools}`
+    workerToolsContext: `Các worker được spawn qua Agent có quyền truy cập vào: ${workerTools}`
       + (mcpClients.length > 0
-        ? `\nWorkers also have MCP tools from: ${serverNames}` : '')
+        ? `\nWorker cũng có MCP tool từ: ${serverNames}` : '')
       + (scratchpadDir ? `\nScratchpad: ${scratchpadDir}` : '')
   }
 }
 ```
 
-The scratchpad directory (gated by the `tengu_scratch` feature flag) is a shared filesystem location where workers can read and write without permission prompts. It enables durable cross-worker knowledge sharing -- one worker's research notes become another worker's input, mediated through the filesystem rather than through the coordinator's token window.
+Thư mục scratchpad (được gated bởi feature flag `tengu_scratch`) là một vị trí filesystem được chia sẻ nơi các worker có thể đọc và ghi mà không cần các prompt quyền. Nó cho phép chia sẻ kiến thức bền vững giữa các worker -- ghi chú nghiên cứu của một worker trở thành input của worker khác, được trung gian thông qua filesystem thay vì thông qua token window của coordinator.
 
-This is significant because it solves a fundamental limitation of the coordinator pattern. Without a scratchpad, all information flows through the coordinator: Worker A produces findings, the coordinator reads them via TaskOutput, synthesizes them into Worker B's prompt. The coordinator's context window becomes the bottleneck -- it must hold all intermediate results long enough to synthesize them. With a scratchpad, Worker A writes findings to `/tmp/scratchpad/auth-analysis.md`, and the coordinator tells Worker B: "Read the auth analysis at `/tmp/scratchpad/auth-analysis.md` and apply the pattern to the OAuth module." The coordinator moves information by reference, not by value.
+Điều này quan trọng vì nó giải quyết một giới hạn cơ bản của pattern coordinator. Không có scratchpad, tất cả thông tin chảy qua coordinator: Worker A tạo ra phát hiện, coordinator đọc chúng qua TaskOutput, tổng hợp chúng vào prompt của Worker B. Context window của coordinator trở thành nút cổ chai -- nó phải giữ tất cả kết quả trung gian đủ lâu để tổng hợp. Với scratchpad, Worker A ghi phát hiện vào `/tmp/scratchpad/auth-analysis.md`, và coordinator nói với Worker B: "Đọc phân tích auth tại `/tmp/scratchpad/auth-analysis.md` và áp dụng pattern cho module OAuth." Coordinator di chuyển thông tin theo tham chiếu, không phải theo giá trị.
 
-### Mutual Exclusion with Fork
+### Loại Trừ Lẫn Nhau với Fork
 
-Coordinator mode and fork-based subagents are mutually exclusive:
+Coordinator mode và fork-based subagent là loại trừ lẫn nhau:
 
 ```typescript
 export function isForkSubagentEnabled(): boolean {
@@ -380,17 +380,17 @@ export function isForkSubagentEnabled(): boolean {
 }
 ```
 
-The conflict is fundamental. Fork agents inherit the parent's entire conversation context -- they are cheap clones that share prompt cache. Coordinator workers are independent agents with fresh context and specific instructions. These are opposing philosophies of delegation, and the system enforces the choice at the feature flag level.
+Xung đột là cơ bản. Fork agent kế thừa toàn bộ ngữ cảnh hội thoại của parent -- chúng là các bản sao rẻ chia sẻ prompt cache. Coordinator worker là các agent độc lập với ngữ cảnh mới và hướng dẫn cụ thể. Đây là các triết lý đối lập về ủy quyền, và hệ thống thực thi lựa chọn ở cấp độ feature flag.
 
 ---
 
-## The Swarm System
+## Hệ Thống Swarm
 
-Coordinator mode is hierarchical: one manager, many workers, top-down control. The swarm system is the peer-to-peer alternative -- multiple Claude Code instances working as a team, with a leader coordinating multiple teammates through message passing.
+Coordinator mode là phân cấp: một manager, nhiều worker, kiểm soát từ trên xuống. Hệ thống swarm là thay thế ngang hàng -- nhiều instance Claude Code làm việc như một team, với một leader điều phối nhiều teammate thông qua message passing.
 
 ### Team Context
 
-Teams are identified by a `teamName` and tracked in `AppState.teamContext`:
+Team được xác định bởi một `teamName` và được theo dõi trong `AppState.teamContext`:
 
 ```typescript
 teamContext?: {
@@ -401,11 +401,11 @@ teamContext?: {
 }
 ```
 
-Each teammate gets a name (for addressing) and a color (for visual distinction in the UI). The team file is persisted on disk so that team membership survives process restarts.
+Mỗi teammate được đặt tên (để đánh địa chỉ) và một màu sắc (để phân biệt trực quan trong UI). File team được lưu trên đĩa để thành viên team tồn tại sau khi khởi động lại tiến trình.
 
 ### Agent Name Registry
 
-Background agents can be given names at spawn time, which makes them addressable by human-readable identifiers instead of random task IDs:
+Background agent có thể được đặt tên tại thời điểm spawn, điều này làm cho chúng có thể được đánh địa chỉ bởi định danh có thể đọc được bởi người thay vì ID task ngẫu nhiên:
 
 ```typescript
 if (name) {
@@ -417,25 +417,25 @@ if (name) {
 }
 ```
 
-The `agentNameRegistry` is a `Map<string, AgentId>`. When `SendMessage` resolves a `to` field, the registry is checked first:
+`agentNameRegistry` là một `Map<string, AgentId>`. Khi `SendMessage` giải quyết trường `to`, registry được kiểm tra trước:
 
 ```typescript
 const registered = appState.agentNameRegistry.get(input.to)
 const agentId = registered ?? toAgentId(input.to)
 ```
 
-This means you can send a message to `"researcher"` instead of `a7j3n9p2`. The indirection is simple but it enables the coordinator to think in terms of roles rather than IDs -- a significant improvement for the model's ability to reason about multi-agent workflows.
+Điều này có nghĩa là bạn có thể gửi message đến `"researcher"` thay vì `a7j3n9p2`. Sự gián tiếp đơn giản nhưng nó cho phép coordinator nghĩ theo vai trò thay vì ID -- một cải tiến đáng kể cho khả năng lý luận của model về các workflow đa agent.
 
-### In-Process Teammates
+### In-Process Teammate
 
-In-process teammates run in the same Node.js process as the leader, isolated via `AsyncLocalStorage`. Their state extends the base with team-specific fields:
+In-process teammate chạy trong cùng tiến trình Node.js với leader, được cô lập thông qua `AsyncLocalStorage`. Trạng thái của chúng mở rộng base với các trường cụ thể của team:
 
 ```typescript
 export type InProcessTeammateTaskState = TaskStateBase & {
   type: 'in_process_teammate'
   identity: TeammateIdentity
   prompt: string
-  messages?: Message[]                  // Capped at 50
+  messages?: Message[]                  // Giới hạn ở 50
   pendingUserMessages: string[]
   isIdle: boolean
   shutdownRequested: boolean
@@ -446,17 +446,17 @@ export type InProcessTeammateTaskState = TaskStateBase & {
 }
 ```
 
-The `messages` cap at 50 entries deserves explanation. During development, analysis revealed that each in-process agent accumulates approximately 20MB of RSS at 500+ turns. Whale sessions -- power users running extended workflows -- were observed launching 292 agents in 2 minutes, driving RSS to 36.8GB. The 50-message cap for the UI representation is a memory safety valve. The agent's actual conversation continues with full history; only the UI-facing snapshot is truncated.
+Giới hạn `messages` ở 50 mục cần được giải thích. Trong quá trình phát triển, phân tích cho thấy mỗi in-process agent tích lũy khoảng 20MB RSS ở 500+ lượt. Các phiên whale -- người dùng chạy các workflow mở rộng -- đã được quan sát khởi chạy 292 agent trong 2 phút, đẩy RSS lên 36,8GB. Giới hạn 50 message cho biểu diễn UI là một van an toàn bộ nhớ. Cuộc hội thoại thực tế của agent tiếp tục với lịch sử đầy đủ; chỉ có snapshot đối mặt với UI bị cắt bớt.
 
-The `isIdle` flag enables a work-stealing pattern. An idle teammate is not consuming tokens or API calls -- it is simply waiting for the next message. The `onIdleCallbacks` array lets the system hook into the transition from active to idle, enabling orchestration patterns like "wait for all teammates to finish, then proceed."
+Cờ `isIdle` cho phép một pattern work-stealing. Một teammate nhàn rỗi không tiêu thụ token hoặc API call -- nó chỉ đơn giản là đang chờ message tiếp theo. Mảng `onIdleCallbacks` cho phép hệ thống hook vào sự chuyển đổi từ active sang idle, cho phép các pattern điều phối như "chờ tất cả teammate hoàn thành, sau đó tiếp tục."
 
-The `currentWorkAbortController` is distinct from the teammate's main abort controller. Aborting the current work controller cancels the teammate's ongoing turn but does not kill the teammate. This enables a "redirect" pattern: the leader sends a higher-priority message, the teammate's current work is aborted, and the teammate picks up the new message. The main abort controller, when aborted, kills the teammate entirely. Two levels of interruption for two levels of intent.
+`currentWorkAbortController` khác với abort controller chính của teammate. Hủy controller công việc hiện tại hủy lượt đang diễn ra của teammate nhưng không giết teammate. Điều này cho phép một pattern "chuyển hướng": leader gửi một message ưu tiên cao hơn, công việc hiện tại của teammate bị hủy, và teammate nhận message mới. Abort controller chính, khi bị hủy, giết teammate hoàn toàn. Hai cấp độ ngắt cho hai cấp độ mục đích.
 
-The `shutdownRequested` flag implements cooperative termination. When the leader sends a shutdown request, this flag is set. The teammate can check it at natural stopping points and wind down gracefully -- finishing its current file write, committing its changes, or sending a final status update. This is gentler than a hard kill, which might leave files in an inconsistent state.
+Cờ `shutdownRequested` triển khai việc kết thúc hợp tác. Khi leader gửi yêu cầu shutdown, cờ này được đặt. Teammate có thể kiểm tra nó tại các điểm dừng tự nhiên và dừng gracefully -- hoàn thành việc ghi file hiện tại, commit các thay đổi, hoặc gửi cập nhật trạng thái cuối cùng. Điều này nhẹ nhàng hơn một hard kill, có thể để lại các file ở trạng thái không nhất quán.
 
-### The Mailbox
+### Mailbox
 
-Teammates communicate via a file-based mailbox system. When `SendMessage` targets a teammate, the message is written to the recipient's mailbox file on disk:
+Teammate giao tiếp thông qua hệ thống mailbox dựa trên file. Khi `SendMessage` nhắm vào một teammate, message được ghi vào file mailbox của người nhận trên đĩa:
 
 ```typescript
 await writeToMailbox(recipientName, {
@@ -468,11 +468,11 @@ await writeToMailbox(recipientName, {
 }, teamName)
 ```
 
-Messages can be plain text, structured protocol messages (shutdown requests, plan approvals), or broadcasts (`to: "*"` sends to all team members excluding the sender). A poller hook processes incoming messages and routes them into the teammate's conversation.
+Message có thể là plain text, các message protocol có cấu trúc (yêu cầu shutdown, phê duyệt kế hoạch), hoặc broadcast (`to: "*"` gửi cho tất cả thành viên team trừ người gửi). Một poller hook xử lý các message đến và định tuyến chúng vào cuộc hội thoại của teammate.
 
-The file-based approach is deliberately simple. There is no message broker, no event bus, no shared memory channel. Files are durable (surviving process crashes), inspectable (you can `cat` a mailbox), and cheap (no infrastructure dependencies). For a system where message volumes are measured in tens per session, not thousands per second, this is the right trade-off. A Redis-backed message queue would add operational complexity, a dependency, and failure modes -- all for a throughput requirement that a filesystem call handles trivially.
+Cách tiếp cận dựa trên file là có chủ đích đơn giản. Không có message broker, không có event bus, không có kênh shared memory. File là bền vững (tồn tại sau khi tiến trình bị crash), có thể kiểm tra (bạn có thể `cat` một mailbox), và rẻ (không có phụ thuộc cơ sở hạ tầng). Đối với một hệ thống nơi khối lượng message được đo bằng hàng chục mỗi phiên, không phải hàng nghìn mỗi giây, đây là sự đánh đổi đúng. Một hàng đợi message được hỗ trợ bởi Redis sẽ thêm độ phức tạp vận hành, một phụ thuộc, và các chế độ thất bại -- tất cả đều vì một yêu cầu thông lượng mà một filesystem call xử lý tầm thường.
 
-The broadcast mechanism deserves a note. When a message is sent to `"*"`, the sender iterates all team members from the team file, skips itself (case-insensitive comparison), and writes to each member's mailbox individually:
+Cơ chế broadcast xứng đáng được chú ý. Khi một message được gửi đến `"*"`, người gửi lặp qua tất cả thành viên team từ file team, bỏ qua chính nó (so sánh không phân biệt hoa thường), và ghi vào mailbox của từng thành viên riêng lẻ:
 
 ```typescript
 for (const member of teamFile.members) {
@@ -484,11 +484,11 @@ for (const recipientName of recipients) {
 }
 ```
 
-There is no fan-out optimization -- each recipient gets a separate file write. Again, at the scale of agent teams (typically 3-8 members), this is perfectly adequate. If a team had 100 members, this would need rethinking. But the 50-message memory cap that prevents 36GB RSS scenarios also implicitly caps the effective team size.
+Không có tối ưu hóa fan-out -- mỗi người nhận nhận một file write riêng. Một lần nữa, ở quy mô của các agent team (thường 3-8 thành viên), điều này hoàn toàn đủ. Nếu một team có 100 thành viên, điều này cần phải được suy nghĩ lại. Nhưng giới hạn bộ nhớ 50 message ngăn chặn các tình huống RSS 36GB cũng ngầm giới hạn kích thước team hiệu quả.
 
-### Permission Forwarding
+### Chuyển Tiếp Quyền
 
-Swarm workers operate with restricted permissions but can escalate to the leader when they need approval for sensitive operations:
+Swarm worker hoạt động với quyền hạn chế nhưng có thể leo thang lên leader khi họ cần phê duyệt cho các thao tác nhạy cảm:
 
 ```typescript
 const request = createPermissionRequest({
@@ -498,13 +498,13 @@ registerPermissionCallback({ requestId, toolUseId, onAllow, onReject })
 void sendPermissionRequestViaMailbox(request)
 ```
 
-The flow is: worker hits a tool that requires permission, the bash classifier attempts auto-approval, and if that fails, the request is forwarded to the leader via the mailbox system. The leader sees the request in their UI and can approve or reject. The callback fires and the worker proceeds. This lets workers operate autonomously for safe operations while maintaining human oversight for dangerous ones.
+Luồng là: worker gặp một tool yêu cầu quyền, bash classifier cố gắng tự động phê duyệt, và nếu thất bại, yêu cầu được chuyển đến leader thông qua hệ thống mailbox. Leader thấy yêu cầu trong UI của họ và có thể phê duyệt hoặc từ chối. Callback kích hoạt và worker tiếp tục. Điều này cho phép worker hoạt động tự chủ cho các thao tác an toàn trong khi duy trì giám sát của con người cho các thao tác nguy hiểm.
 
 ---
 
-## Inter-Agent Communication: SendMessage
+## Giao Tiếp Giữa Agent: SendMessage
 
-`SendMessageTool` is the universal communication primitive. It handles four distinct routing modes through a single tool interface, selected by the shape of the `to` field.
+`SendMessageTool` là primitive giao tiếp phổ quát. Nó xử lý bốn chế độ định tuyến riêng biệt thông qua một interface tool duy nhất, được chọn bởi hình dạng của trường `to`.
 
 ### Input Schema
 
@@ -524,24 +524,24 @@ inputSchema = z.object({
 })
 ```
 
-The `message` field is a union of plain text and structured protocol messages. This means SendMessage serves double duty -- it is both the informal chat channel ("here are my findings") and the formal protocol layer ("I approve your plan" / "please shut down").
+Trường `message` là union của plain text và các message protocol có cấu trúc. Điều này có nghĩa là SendMessage phục vụ hai vai trò -- nó vừa là kênh chat không chính thức ("đây là phát hiện của tôi") vừa là tầng protocol chính thức ("Tôi phê duyệt kế hoạch của bạn" / "vui lòng tắt máy").
 
-### Routing Dispatch
+### Dispatch Định Tuyến
 
-The `call()` method follows a priority-ordered dispatch chain:
+Phương thức `call()` theo một chuỗi dispatch theo thứ tự ưu tiên:
 
 ```mermaid
 graph TD
-    START["SendMessage(to: X)"] --> B{starts with 'bridge:'?}
-    B -->|Yes| BRIDGE[Bridge relay\ncross-machine via Remote Control]
-    B -->|No| U{starts with 'uds:'?}
-    U -->|Yes| UDS[Unix Domain Socket\nlocal inter-process]
-    U -->|No| R{found in agentNameRegistry\nor AppState.tasks?}
-    R -->|Yes, running| Q[Queue pending message\ndelivered at tool-round boundary]
-    R -->|Yes, terminal| RESUME[Auto-resume agent\nfrom disk transcript]
-    R -->|No| T{team context active?}
-    T -->|Yes| MAIL[Write to mailbox file]
-    T -->|No| ERR[Error: recipient not found]
+    START["SendMessage(to: X)"] --> B{bắt đầu bằng 'bridge:'?}
+    B -->|Có| BRIDGE[Bridge relay\nxuyên máy qua Remote Control]
+    B -->|Không| U{bắt đầu bằng 'uds:'?}
+    U -->|Có| UDS[Unix Domain Socket\ninter-process cục bộ]
+    U -->|Không| R{tìm thấy trong agentNameRegistry\nhoặc AppState.tasks?}
+    R -->|Có, đang chạy| Q[Xếp hàng message đang chờ\ngiao tại ranh giới tool-round]
+    R -->|Có, kết thúc| RESUME[Tự động resume agent\ntừ transcript đĩa]
+    R -->|Không| T{team context đang hoạt động?}
+    T -->|Có| MAIL[Ghi vào file mailbox]
+    T -->|Không| ERR[Lỗi: không tìm thấy người nhận]
 
     style BRIDGE fill:#69b
     style UDS fill:#69b
@@ -551,30 +551,30 @@ graph TD
     style ERR fill:#f66
 ```
 
-**1. Bridge messages** (`bridge:<session-id>`). Cross-machine communication via Anthropic's Remote Control servers. This is the widest reach -- two Claude Code instances on different machines, potentially different continents, communicating through a relay. The system requires explicit user consent before sending bridge messages -- a safety check that prevents one agent from unilaterally establishing communication with a remote instance. Without this gate, a compromised or confused agent could exfiltrate information to a remote session. The consent check uses `postInterClaudeMessage()`, which handles serialization and transport over the Remote Control relay.
+**1. Bridge message** (`bridge:<session-id>`). Giao tiếp xuyên máy thông qua Remote Control server của Anthropic. Đây là phạm vi rộng nhất -- hai instance Claude Code trên các máy khác nhau, có thể ở các lục địa khác nhau, giao tiếp qua relay. Hệ thống yêu cầu sự đồng ý rõ ràng của người dùng trước khi gửi bridge message -- một kiểm tra an toàn ngăn chặn một agent tự mình thiết lập giao tiếp với một phiên remote. Không có cổng này, một agent bị xâm phạm hoặc nhầm lẫn có thể lọc thông tin ra một phiên remote. Kiểm tra đồng ý sử dụng `postInterClaudeMessage()`, xử lý tuần tự hóa và vận chuyển qua relay Remote Control.
 
-**2. UDS messages** (`uds:<socket-path>`). Local inter-process communication via Unix Domain Sockets. This is for Claude Code instances running on the same machine but in different processes -- for example, a VS Code extension hosting one instance and a terminal hosting another. UDS communication is fast (no network round-trip), secure (filesystem permissions control access), and reliable (the kernel handles delivery). The `sendToUdsSocket()` function serializes the message and writes it to the socket path specified in the `to` field. Peers discover each other via a `ListPeers` tool that scans for active UDS endpoints.
+**2. UDS message** (`uds:<socket-path>`). Giao tiếp inter-process cục bộ thông qua Unix Domain Socket. Điều này dành cho các instance Claude Code chạy trên cùng một máy nhưng trong các tiến trình khác nhau -- ví dụ: VS Code extension hosting một instance và terminal hosting một instance khác. Giao tiếp UDS nhanh (không có round-trip mạng), an toàn (quyền filesystem kiểm soát truy cập), và đáng tin cậy (kernel xử lý việc giao hàng). Hàm `sendToUdsSocket()` tuần tự hóa message và ghi nó vào đường dẫn socket được chỉ định trong trường `to`. Peer khám phá nhau thông qua tool `ListPeers` quét các endpoint UDS đang hoạt động.
 
-**3. In-process subagent routing** (plain name or agent ID). This is the most common path. The routing logic:
+**3. Định tuyến in-process subagent** (tên đơn giản hoặc agent ID). Đây là đường dẫn phổ biến nhất. Logic định tuyến:
 
-- Look up `input.to` in the `agentNameRegistry`
-- If found and running: `queuePendingMessage()` -- the message waits for the next tool-round boundary
-- If found but in a terminal state: `resumeAgentBackground()` -- the agent is transparently restarted
-- If not in `AppState`: attempt to resume from the disk transcript
+- Tra cứu `input.to` trong `agentNameRegistry`
+- Nếu tìm thấy và đang chạy: `queuePendingMessage()` -- message chờ đến ranh giới tool-round tiếp theo
+- Nếu tìm thấy nhưng ở trạng thái kết thúc: `resumeAgentBackground()` -- agent được khởi động lại một cách trong suốt
+- Nếu không trong `AppState`: cố gắng resume từ transcript đĩa
 
-**4. Team mailbox** (fallback when team context is active). Named recipients get messages written to their mailbox files. The `"*"` wildcard triggers a broadcast to all team members.
+**4. Team mailbox** (dự phòng khi team context đang hoạt động). Người nhận được đặt tên nhận message được ghi vào các file mailbox của họ. Ký tự đại diện `"*"` kích hoạt broadcast cho tất cả thành viên team.
 
-### Structured Protocols
+### Protocol Có Cấu Trúc
 
-Beyond plain text, SendMessage carries two formal protocols.
+Ngoài plain text, SendMessage mang hai protocol chính thức.
 
-**The shutdown protocol.** The leader sends `{ type: 'shutdown_request', reason: '...' }` to a teammate. The teammate responds with `{ type: 'shutdown_response', request_id, approve: true/false, reason }`. If approved, in-process teammates abort their controller; tmux-based teammates receive a `gracefulShutdown()` call. The protocol is cooperative -- a teammate can reject a shutdown request if it is in the middle of critical work, and the leader must handle that case.
+**Protocol shutdown.** Leader gửi `{ type: 'shutdown_request', reason: '...' }` cho một teammate. Teammate phản hồi với `{ type: 'shutdown_response', request_id, approve: true/false, reason }`. Nếu được phê duyệt, in-process teammate hủy controller của chúng; teammate dựa trên tmux nhận cuộc gọi `gracefulShutdown()`. Protocol là hợp tác -- một teammate có thể từ chối yêu cầu shutdown nếu nó đang ở giữa công việc quan trọng, và leader phải xử lý trường hợp đó.
 
-**The plan approval protocol.** Teammates operating in plan mode must get approval before executing. They submit a plan, and the leader responds with `{ type: 'plan_approval_response', request_id, approve, feedback }`. Only the team lead can issue approvals. This creates a review gate -- the leader can examine a worker's intended approach before any files are touched, catching misunderstandings early.
+**Protocol phê duyệt kế hoạch.** Teammate hoạt động ở plan mode phải nhận được phê duyệt trước khi thực thi. Họ gửi một kế hoạch, và leader phản hồi với `{ type: 'plan_approval_response', request_id, approve, feedback }`. Chỉ có team lead mới có thể phê duyệt. Điều này tạo ra một review gate -- leader có thể xem xét cách tiếp cận dự định của worker trước khi bất kỳ file nào bị chạm vào, phát hiện sự hiểu nhầm sớm.
 
-### The Auto-Resume Pattern
+### Pattern Auto-Resume
 
-The most elegant feature of the routing system is transparent agent resumption. When `SendMessage` targets a completed or killed agent, instead of returning an error, it resurrects the agent:
+Tính năng thanh lịch nhất của hệ thống định tuyến là việc tự động resume agent trong suốt. Khi `SendMessage` nhắm vào một agent đã hoàn thành hoặc bị giết, thay vì trả về lỗi, nó hồi sinh agent:
 
 ```typescript
 if (task.status !== 'running') {
@@ -587,113 +587,113 @@ if (task.status !== 'running') {
   return {
     data: {
       success: true,
-      message: `Agent "${input.to}" was stopped; resumed with your message`
+      message: `Agent "${input.to}" đã dừng; được resume với message của bạn`
     }
   }
 }
 ```
 
-The `resumeAgentBackground()` function reconstructs the agent from its disk transcript:
+Hàm `resumeAgentBackground()` tái tạo agent từ transcript đĩa của nó:
 
-1. Reads the sidechain JSONL transcript
-2. Reconstructs the message history, filtering orphaned thinking blocks and unresolved tool uses
-3. Rebuilds the content replacement state for prompt cache stability
-4. Resolves the original agent definition from stored metadata
-5. Re-registers as a background task with a fresh abort controller
-6. Calls `runAgent()` with the restored history plus the new message as prompt
+1. Đọc transcript JSONL sidechain
+2. Tái tạo lịch sử message, lọc các thinking block orphaned và tool use chưa được giải quyết
+3. Xây dựng lại trạng thái thay thế nội dung cho sự ổn định prompt cache
+4. Giải quyết định nghĩa agent gốc từ metadata đã lưu
+5. Đăng ký lại như một background task với abort controller mới
+6. Gọi `runAgent()` với lịch sử đã khôi phục cộng với message mới làm prompt
 
-From the coordinator's perspective, sending a message to a dead agent and sending a message to a live agent are the same operation. The routing layer handles the complexity. This means coordinators do not need to track which agents are alive -- they simply send messages and the system figures it out.
+Từ góc độ của coordinator, gửi message cho một agent đã chết và gửi message cho một agent đang sống là cùng một thao tác. Tầng định tuyến xử lý độ phức tạp. Điều này có nghĩa là coordinator không cần theo dõi agent nào đang sống -- chúng chỉ đơn giản gửi message và hệ thống tìm ra.
 
-The implications are significant. Without auto-resume, the coordinator would need to maintain a mental model of agent liveness: "Is `researcher` still running? Let me check. It completed. I need to spawn a new agent. But wait, should I use the same name? Will it have the same context?" With auto-resume, all of that collapses to: "Send `researcher` a message." If it is alive, the message is queued. If it is dead, it is resurrected with its full history. The coordinator's prompt complexity drops dramatically.
+Các tác động là đáng kể. Không có auto-resume, coordinator sẽ cần duy trì một mô hình tâm lý về tính sống của agent: "Researcher có còn đang chạy không? Hãy kiểm tra. Nó đã hoàn thành. Tôi cần spawn một agent mới. Nhưng khoan, tôi có nên dùng cùng tên không? Nó có cùng ngữ cảnh không?" Với auto-resume, tất cả điều đó thu gọn thành: "Gửi message cho `researcher`." Nếu nó còn sống, message được xếp hàng. Nếu nó đã chết, nó được hồi sinh với lịch sử đầy đủ. Độ phức tạp prompt của coordinator giảm đáng kể.
 
-There is a cost, of course. Resuming from a disk transcript means re-reading potentially thousands of messages, reconstructing internal state, and making a new API call with a full context window. For a long-lived agent, this can be expensive in both latency and tokens. But the alternative -- requiring the coordinator to manually manage agent lifecycles -- is worse. The coordinator is an LLM. It is good at reasoning about problems and writing instructions. It is bad at bookkeeping. Auto-resume plays to the LLM's strengths by eliminating a category of bookkeeping entirely.
+Tất nhiên có chi phí. Resume từ transcript đĩa có nghĩa là đọc lại hàng nghìn message, tái tạo trạng thái nội bộ, và thực hiện một API call mới với context window đầy đủ. Đối với một agent sống lâu, điều này có thể tốn kém cả về độ trễ và token. Nhưng giải pháp thay thế -- yêu cầu coordinator quản lý thủ công vòng đời agent -- tệ hơn. Coordinator là một LLM. Nó giỏi lý luận về các vấn đề và viết hướng dẫn. Nó không giỏi kế toán. Auto-resume phát huy điểm mạnh của LLM bằng cách loại bỏ hoàn toàn một danh mục kế toán.
 
 ---
 
-## TaskStop: The Kill Switch
+## TaskStop: Kill Switch
 
-`TaskStopTool` is the complement to Agent and SendMessage -- it terminates running tasks:
+`TaskStopTool` là phần bổ sung cho Agent và SendMessage -- nó kết thúc các task đang chạy:
 
 ```typescript
 inputSchema = z.strictObject({
   task_id: z.string().optional(),
-  shell_id: z.string().optional(),  // Deprecated backward compat
+  shell_id: z.string().optional(),  // Không dùng nữa -- tương thích ngược
 })
 ```
 
-The implementation delegates to `stopTask()`, which dispatches based on task type:
+Triển khai ủy quyền cho `stopTask()`, dispatch dựa trên loại task:
 
-1. Look up the task in `AppState.tasks`
-2. Call `getTaskByType(task.type).kill(taskId, setAppState)`
-3. For agents: abort the controller, set status to `'killed'`, start the eviction timer
-4. For shells: kill the process group
+1. Tra cứu task trong `AppState.tasks`
+2. Gọi `getTaskByType(task.type).kill(taskId, setAppState)`
+3. Đối với agent: hủy controller, đặt trạng thái thành `'killed'`, bắt đầu bộ đếm eviction
+4. Đối với shell: giết process group
 
-The tool has a legacy alias `"KillShell"` -- a reminder that the task system evolved from simpler origins where the only background operation was a shell command.
+Tool có một alias kế thừa `"KillShell"` -- một lời nhắc nhở rằng hệ thống task đã phát triển từ nguồn gốc đơn giản hơn nơi thao tác nền duy nhất là một lệnh shell.
 
-The kill mechanism varies by task type, but the pattern is consistent. For agents, killing means aborting the abort controller (which causes the `query()` loop to exit at the next yield point), setting the status to `'killed'`, and starting an eviction timer so the task state is cleaned up after a grace period. For shells, killing means sending a signal to the process group -- `SIGTERM` first, then `SIGKILL` if the process does not exit within a timeout. For in-process teammates, killing also triggers a shutdown notification to the team so other members know the teammate is gone.
+Cơ chế kill thay đổi theo loại task, nhưng pattern là nhất quán. Đối với agent, giết có nghĩa là hủy abort controller (khiến vòng lặp `query()` thoát tại điểm yield tiếp theo), đặt trạng thái thành `'killed'`, và bắt đầu bộ đếm eviction để trạng thái task được dọn dẹp sau khoảng thời gian ân hạn. Đối với shell, giết có nghĩa là gửi tín hiệu đến process group -- `SIGTERM` trước, sau đó `SIGKILL` nếu tiến trình không thoát trong thời gian chờ. Đối với in-process teammate, giết cũng kích hoạt thông báo shutdown cho team để các thành viên khác biết teammate đã ra đi.
 
-The eviction timer is worth noting. When an agent is killed, its state is not immediately purged. It lingers in `AppState.tasks` for a grace period (controlled by `evictAfter`) so that the UI can show the killed status, any final output can be read, and auto-resume via SendMessage remains possible. After the grace period, the state is garbage collected. This is the same pattern used for completed tasks -- the system distinguishes between "finished" (result available) and "forgotten" (state purged).
+Bộ đếm eviction đáng được chú ý. Khi một agent bị giết, trạng thái của nó không bị xóa ngay lập tức. Nó vẫn trong `AppState.tasks` trong khoảng thời gian ân hạn (được kiểm soát bởi `evictAfter`) để UI có thể hiển thị trạng thái bị giết, bất kỳ đầu ra cuối cùng nào có thể được đọc, và auto-resume thông qua SendMessage vẫn có thể. Sau khoảng thời gian ân hạn, trạng thái được thu gom rác. Đây là pattern tương tự được sử dụng cho các task đã hoàn thành -- hệ thống phân biệt giữa "đã xong" (kết quả có sẵn) và "đã quên" (trạng thái đã xóa).
 
 ---
 
-## Choosing Between Patterns
+## Chọn Giữa Các Pattern
 
-(A note on naming: the codebase also contains `TaskCreate`/`TaskGet`/`TaskList`/`TaskUpdate` tools that manage a structured todo list -- a completely separate system from the background task state machine described here. `TaskStop` operates on `AppState.tasks`; `TaskUpdate` operates on a project tracking data store. The naming overlap is historical and a recurring source of model confusion.)
+(Một lưu ý về đặt tên: codebase cũng chứa các tool `TaskCreate`/`TaskGet`/`TaskList`/`TaskUpdate` quản lý một danh sách todo có cấu trúc -- một hệ thống hoàn toàn tách biệt với background task state machine được mô tả ở đây. `TaskStop` hoạt động trên `AppState.tasks`; `TaskUpdate` hoạt động trên một kho lưu trữ dữ liệu theo dõi dự án. Sự chồng chéo đặt tên là lịch sử và là nguồn gây nhầm lẫn cho model.)
 
-With three orchestration patterns available -- background delegation, coordinator mode, and swarm teams -- the natural question is when to use each.
+Với ba pattern điều phối có sẵn -- background delegation, coordinator mode, và swarm team -- câu hỏi tự nhiên là khi nào nên dùng cái nào.
 
-**Simple delegation** (Agent tool with `run_in_background: true`) is appropriate when the parent has one or two independent tasks to offload. Run the tests in the background while continuing to edit. Search the codebase while waiting for a build. The parent stays in control, checks results when ready, and never needs a complex communication protocol. The overhead is minimal -- one task state entry, one disk output file, one notification on completion.
+**Ủy quyền đơn giản** (Agent tool với `run_in_background: true`) phù hợp khi parent có một hoặc hai task độc lập để offload. Chạy test ở nền trong khi tiếp tục chỉnh sửa. Tìm kiếm codebase trong khi chờ build. Parent duy trì kiểm soát, kiểm tra kết quả khi sẵn sàng, và không bao giờ cần một giao thức truyền thông phức tạp. Overhead là tối thiểu -- một mục trạng thái task, một file đầu ra đĩa, một thông báo khi hoàn thành.
 
-**Coordinator mode** is appropriate when the problem decomposes into a research phase, a synthesis phase, and an implementation phase -- and when the coordinator needs to reason across the results of multiple workers before directing the next step. The coordinator cannot touch files, which forces clean separation of concerns: thinking happens in one context, doing happens in another. The 370-line system prompt is not ceremony -- it encodes patterns that prevent the most common failure mode of LLM delegation, which is delegating comprehension instead of delegating action.
+**Coordinator mode** phù hợp khi vấn đề phân rã thành giai đoạn nghiên cứu, giai đoạn tổng hợp, và giai đoạn triển khai -- và khi coordinator cần lý luận qua các kết quả của nhiều worker trước khi hướng dẫn bước tiếp theo. Coordinator không thể chạm vào file, điều này buộc tách biệt mối quan tâm rõ ràng: suy nghĩ xảy ra trong một ngữ cảnh, thực hiện xảy ra trong một ngữ cảnh khác. System prompt 370 dòng không phải là nghi lễ -- nó mã hóa các pattern ngăn chặn chế độ thất bại phổ biến nhất của ủy quyền LLM, là ủy quyền sự hiểu biết thay vì ủy quyền hành động.
 
-**Swarm teams** are appropriate for long-running collaborative sessions where agents need peer-to-peer communication, where the work is ongoing rather than batch-oriented, and where agents may need to idle and resume based on incoming messages. The mailbox system supports asynchronous patterns that coordinator mode (which is synchronous spawn-wait-synthesize) does not. Plan approval gates add a review layer. Permission forwarding maintains security without requiring every agent to have full privileges.
+**Swarm team** phù hợp cho các phiên cộng tác dài hạn nơi các agent cần giao tiếp ngang hàng, nơi công việc đang diễn ra thay vì theo batch, và nơi các agent có thể cần nghỉ và resume dựa trên các message đến. Hệ thống mailbox hỗ trợ các pattern bất đồng bộ mà coordinator mode (là đồng bộ spawn-wait-synthesize) không hỗ trợ. Review gate phê duyệt kế hoạch thêm một tầng review. Chuyển tiếp quyền duy trì bảo mật mà không yêu cầu mọi agent có đầy đủ quyền.
 
-A practical decision table:
+Bảng quyết định thực tế:
 
-| Scenario | Pattern | Why |
+| Kịch bản | Pattern | Lý do |
 |----------|---------|-----|
-| Run tests while editing | Simple delegation | One background task, no coordination needed |
-| Search codebase for all usages | Simple delegation | Fire-and-forget, read output when done |
-| Refactor 40 files across 3 modules | Coordinator | Research phase finds patterns, synthesis plans changes, workers execute in parallel per module |
-| Multi-day feature development with review gates | Swarm | Long-lived agents, plan approval protocol, peer communication |
-| Fix a bug with known location | Neither -- single agent | Orchestration overhead exceeds the benefit for focused, sequential work |
-| Migrate database schema + update API + update frontend | Coordinator | Three independent workstreams after a shared research/planning phase |
-| Pair programming with user oversight | Swarm with plan mode | Worker proposes, leader approves, worker executes |
+| Chạy test trong khi chỉnh sửa | Ủy quyền đơn giản | Một background task, không cần điều phối |
+| Tìm kiếm tất cả usage trong codebase | Ủy quyền đơn giản | Fire-and-forget, đọc đầu ra khi xong |
+| Tái cấu trúc 40 file qua 3 module | Coordinator | Giai đoạn nghiên cứu tìm pattern, tổng hợp lên kế hoạch thay đổi, worker thực hiện song song theo module |
+| Phát triển tính năng nhiều ngày với review gate | Swarm | Agent sống lâu, protocol phê duyệt kế hoạch, giao tiếp ngang hàng |
+| Sửa một bug ở vị trí đã biết | Không cái nào -- agent đơn | Overhead điều phối vượt quá lợi ích cho công việc tập trung, tuần tự |
+| Di chuyển schema database + cập nhật API + cập nhật frontend | Coordinator | Ba luồng công việc độc lập sau giai đoạn nghiên cứu/lên kế hoạch chung |
+| Pair programming với giám sát người dùng | Swarm với plan mode | Worker đề xuất, leader phê duyệt, worker thực thi |
 
-The patterns are not mutually exclusive in principle, but they are in practice. Coordinator mode disables fork subagents. Swarm teams have their own communication protocol that does not mix with coordinator task notifications. The choice is made at session startup via environment variables and feature flags, and it shapes the entire interaction model.
+Các pattern về nguyên tắc không loại trừ lẫn nhau, nhưng trong thực tế chúng là vậy. Coordinator mode vô hiệu hóa fork subagent. Swarm team có giao thức truyền thông riêng không trộn lẫn với coordinator task notification. Lựa chọn được thực hiện khi khởi động phiên thông qua biến môi trường và feature flag, và nó định hình toàn bộ mô hình tương tác.
 
-One final observation: the simplest pattern is almost always the right starting point. Most tasks do not need coordinator mode or swarm teams. A single agent with occasional background delegation handles the vast majority of development work. The sophisticated patterns exist for the 5% of cases where the problem is genuinely wide, genuinely parallel, or genuinely long-running. Reaching for coordinator mode on a single-file bug fix is like deploying Kubernetes for a static website -- technically possible, architecturally inappropriate.
-
----
-
-## The Cost of Orchestration
-
-Before examining what the orchestration layer reveals philosophically, it is worth acknowledging what it costs practically.
-
-Every background agent is a separate API conversation. It has its own context window, its own token budget, and its own prompt cache slot. A coordinator that spawns 5 research workers is making 6 concurrent API calls, each with its own system prompt, tool definitions, and CLAUDE.md injection. The token overhead is not trivial -- the system prompt alone can be thousands of tokens, and each worker re-reads files that other workers may have already read.
-
-The communication channels add latency. Disk output files require filesystem I/O. Task notifications are delivered at tool-round boundaries, not instantly. The command queue introduces a full round-trip delay -- the coordinator sends a message, the message waits for the worker to finish its current tool use, the worker processes the message, and the result is written to disk for the coordinator to read.
-
-The state management adds complexity. Seven task types, five statuses, and dozens of fields per task state. The eviction logic, the garbage collection timers, the memory caps -- all of this exists because unbounded state growth caused real production incidents (36.8GB RSS).
-
-None of this means orchestration is wrong. It means orchestration is a tool with a cost, and the cost should be weighed against the benefit. Running 5 parallel workers to search a codebase is worthwhile when the search would take 5 sequential minutes. Running a coordinator to fix a typo in one file is pure overhead.
+Một quan sát cuối cùng: pattern đơn giản nhất hầu như luôn là điểm khởi đầu đúng. Hầu hết các task không cần coordinator mode hoặc swarm team. Một agent đơn với việc ủy quyền nền thỉnh thoảng xử lý phần lớn công việc phát triển. Các pattern phức tạp tồn tại cho 5% trường hợp khi vấn đề thực sự rộng, thực sự song song, hoặc thực sự kéo dài. Tiếp cận coordinator mode cho một bug đơn file cũng giống như triển khai Kubernetes cho một website tĩnh -- về mặt kỹ thuật có thể, nhưng không phù hợp về mặt kiến trúc.
 
 ---
 
-## What the Orchestration Layer Reveals
+## Chi Phí Của Orchestration
 
-The most interesting aspect of this system is not any individual mechanism -- task states, mailboxes, and notification XML are all straightforward engineering. What is interesting is the *design philosophy* that emerges from how they fit together.
+Trước khi xem xét những gì tầng orchestration tiết lộ về mặt triết học, đáng để thừa nhận những gì nó tốn về mặt thực tế.
 
-The coordinator prompt's "never delegate understanding" is not just good advice for LLM orchestration. It is a statement about the fundamental limitation of context-window-based reasoning. A worker with a fresh context window cannot understand what the coordinator understood after reading 50 files and synthesizing three research reports. The only way to bridge that gap is for the coordinator to distill its understanding into a specific, actionable prompt. Vague delegation is not just inefficient -- it is information-theoretically lossy.
+Mọi background agent là một cuộc hội thoại API riêng. Nó có context window riêng, ngân sách token riêng, và slot prompt cache riêng. Một coordinator spawn 5 worker nghiên cứu đang thực hiện 6 API call đồng thời, mỗi cái với system prompt riêng, định nghĩa tool riêng, và injection CLAUDE.md riêng. Overhead token không tầm thường -- system prompt một mình có thể là hàng nghìn token, và mỗi worker đọc lại các file mà các worker khác có thể đã đọc.
 
-The auto-resume pattern in SendMessage reveals a preference for *apparent simplicity over actual simplicity*. The implementation is complex -- reading disk transcripts, reconstructing content replacement state, re-resolving agent definitions. But the interface is trivial: send a message, and it works regardless of whether the recipient is alive or dead. The complexity is absorbed by the infrastructure so that the model (and the user) can reason in simpler terms.
+Các kênh truyền thông thêm độ trễ. File đầu ra đĩa yêu cầu filesystem I/O. Task notification được giao tại các ranh giới tool-round, không phải ngay lập tức. Hàng đợi lệnh giới thiệu một độ trễ round-trip đầy đủ -- coordinator gửi message, message chờ worker hoàn thành tool use hiện tại, worker xử lý message, và kết quả được ghi vào đĩa để coordinator đọc.
 
-And the 50-message memory cap on in-process teammates is a reminder that orchestration systems operate under real physical constraints. 292 agents in 2 minutes reaching 36.8GB of RSS is not a theoretical concern -- it happened in production. The abstractions are elegant, but they run on hardware with finite memory, and the system must degrade gracefully when users push it to extremes.
+Quản lý trạng thái thêm độ phức tạp. Bảy loại task, năm trạng thái, và hàng chục trường cho mỗi trạng thái task. Logic eviction, bộ đếm thu gom rác, giới hạn bộ nhớ -- tất cả điều này tồn tại vì tăng trưởng trạng thái không bị ràng buộc gây ra các sự cố sản xuất thực sự (RSS 36,8GB).
 
-There is also a lesson in the layered architecture itself. The task state machine is agnostic -- it does not know about coordinators or swarms. The communication channels are agnostic -- SendMessage does not know whether it is being called by a coordinator, a swarm leader, or a standalone agent. The coordinator prompt is layered on top, adding methodology without changing the underlying machinery. Each layer can be understood independently, tested independently, and evolved independently. When the team added the swarm system, they did not need to modify the task state machine. When they added the coordinator prompt, they did not need to modify SendMessage.
+Không có nghĩa là orchestration là sai. Điều đó có nghĩa là orchestration là một công cụ có chi phí, và chi phí nên được so sánh với lợi ích. Chạy 5 worker song song để tìm kiếm codebase là đáng khi tìm kiếm sẽ mất 5 phút tuần tự. Chạy một coordinator để sửa một lỗi chính tả trong một file là overhead thuần túy.
 
-This is the hallmark of well-factored orchestration: the primitives are general, and the patterns are composed from them. A coordinator is just an agent with restricted tools and a detailed system prompt. A swarm leader is just an agent with a team context and mailbox access. A background worker is just an agent with an independent abort controller and a disk output file. The seven task types, five statuses, and four routing modes combine to produce orchestration patterns that are greater than the sum of their parts.
+---
 
-The orchestration layer is where Claude Code stops being a single-threaded tool executor and becomes something closer to a development team. The task state machine provides the bookkeeping. The communication channels provide the information flow. The coordinator prompt provides the methodology. And the swarm system provides the peer-to-peer topology for problems that do not fit a strict hierarchy. Together, they make it possible for a language model to do what no single model invocation can: work on wide problems, in parallel, with coordination.
+## Những Gì Tầng Orchestration Tiết Lộ
 
-The next chapter examines the permission system -- the safety layer that determines which of these agents can do what, and how dangerous operations are escalated from workers to humans. Orchestration without permission controls would be a force multiplier for mistakes. The permission system ensures that more agents means more capability, not more risk.
+Khía cạnh thú vị nhất của hệ thống này không phải là bất kỳ cơ chế riêng lẻ nào -- trạng thái task, mailbox, và thông báo XML đều là kỹ thuật đơn giản. Điều thú vị là *triết lý thiết kế* nổi lên từ cách chúng phù hợp với nhau.
+
+"Không bao giờ ủy quyền sự hiểu biết" của coordinator prompt không chỉ là lời khuyên tốt cho LLM orchestration. Đó là tuyên bố về giới hạn cơ bản của lý luận dựa trên context window. Một worker với context window mới không thể hiểu những gì coordinator đã hiểu sau khi đọc 50 file và tổng hợp ba báo cáo nghiên cứu. Cách duy nhất để thu hẹp khoảng cách đó là coordinator chắt lọc sự hiểu biết của nó thành một prompt cụ thể, có thể thực hiện được. Ủy quyền mơ hồ không chỉ là kém hiệu quả -- nó là mất mát thông tin theo lý thuyết thông tin.
+
+Pattern auto-resume trong SendMessage tiết lộ sở thích *tính đơn giản bề ngoài hơn tính đơn giản thực sự*. Triển khai là phức tạp -- đọc transcript đĩa, tái tạo trạng thái thay thế nội dung, tái giải quyết định nghĩa agent. Nhưng interface là tầm thường: gửi message, và nó hoạt động bất kể người nhận còn sống hay đã chết. Độ phức tạp được hấp thụ bởi cơ sở hạ tầng để model (và người dùng) có thể lý luận theo các thuật ngữ đơn giản hơn.
+
+Và giới hạn bộ nhớ 50 message trên in-process teammate là lời nhắc nhở rằng các hệ thống orchestration hoạt động dưới các ràng buộc vật lý thực sự. 292 agent trong 2 phút đạt 36,8GB RSS không phải là mối quan tâm lý thuyết -- nó đã xảy ra trong sản xuất. Các trừu tượng là thanh lịch, nhưng chúng chạy trên phần cứng với bộ nhớ hữu hạn, và hệ thống phải suy giảm gracefully khi người dùng đẩy nó đến cực điểm.
+
+Cũng có một bài học trong kiến trúc theo lớp chính nó. Task state machine là agnostic -- nó không biết về coordinator hay swarm. Các kênh truyền thông là agnostic -- SendMessage không biết liệu nó đang được gọi bởi một coordinator, một swarm leader, hay một agent độc lập. Coordinator prompt được lớp trên đỉnh, thêm phương pháp luận mà không thay đổi máy móc cơ bản. Mỗi lớp có thể được hiểu độc lập, kiểm tra độc lập, và phát triển độc lập. Khi team thêm hệ thống swarm, họ không cần sửa đổi task state machine. Khi họ thêm coordinator prompt, họ không cần sửa đổi SendMessage.
+
+Đây là đặc điểm của orchestration được factor tốt: các primitive là chung, và các pattern được tổ hợp từ chúng. Một coordinator chỉ là một agent với các tool bị hạn chế và một system prompt chi tiết. Một swarm leader chỉ là một agent với team context và quyền truy cập mailbox. Một background worker chỉ là một agent với abort controller độc lập và file đầu ra đĩa. Bảy loại task, năm trạng thái, và bốn chế độ định tuyến kết hợp để tạo ra các pattern orchestration lớn hơn tổng các phần của chúng.
+
+Tầng orchestration là nơi Claude Code dừng là một công cụ thực thi đơn luồng và trở thành thứ gì đó gần hơn với một team phát triển. Task state machine cung cấp sổ sách kế toán. Các kênh truyền thông cung cấp luồng thông tin. Coordinator prompt cung cấp phương pháp luận. Và hệ thống swarm cung cấp topology ngang hàng cho các vấn đề không phù hợp với một phân cấp chặt chẽ. Cùng nhau, chúng làm cho một ngôn ngữ model có thể thực hiện những gì không một model invocation đơn nào có thể: làm việc trên các vấn đề rộng, song song, với sự điều phối.
+
+Chương tiếp theo xem xét hệ thống quyền -- tầng an toàn xác định agent nào có thể làm gì, và cách các thao tác nguy hiểm được leo thang từ worker lên con người. Orchestration không có kiểm soát quyền sẽ là một bộ khuếch đại lực cho các sai lầm. Hệ thống quyền đảm bảo rằng nhiều agent hơn có nghĩa là nhiều khả năng hơn, không phải nhiều rủi ro hơn.

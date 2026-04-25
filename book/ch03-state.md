@@ -1,180 +1,180 @@
-# Chapter 3: State -- The Two-Tier Architecture
+# Chương 3: State — Kiến trúc Hai Tầng
 
-Chapter 2 traced the bootstrap pipeline from process start to first render. By the end, the system had a fully configured environment. But configured with *what*? Where does the session ID live? The current model? The message history? The cost tracker? The permission mode? Where does state live, and why does it live there?
+Chương 2 truy vết pipeline bootstrap từ khi process bắt đầu đến lần render đầu tiên. Cuối cùng, hệ thống có một môi trường được cấu hình đầy đủ. Nhưng được cấu hình với *gì*? Session ID ở đâu? Model hiện tại? Lịch sử tin nhắn? Bộ theo dõi chi phí? Chế độ quyền hạn? State ở đâu, và tại sao nó ở đó?
 
-Every long-running application eventually faces this question. For a simple CLI tool the answer is trivial -- a few variables in `main()`. But Claude Code is not a simple CLI tool. It is a React application rendered through Ink, with a process lifecycle that spans hours, a plugin system that loads at arbitrary times, an API layer that must construct prompts from cached context, a cost tracker that survives process restarts, and dozens of infrastructure modules that need to read and write shared data without importing each other.
+Mọi ứng dụng chạy lâu dài cuối cùng đều đối mặt với câu hỏi này. Đối với một công cụ CLI đơn giản, câu trả lời là tầm thường — vài biến trong `main()`. Nhưng Claude Code không phải là một công cụ CLI đơn giản. Nó là một ứng dụng React được render qua Ink, với vòng đời process kéo dài nhiều giờ, một hệ thống plugin tải tại các thời điểm tùy ý, một tầng API phải xây dựng prompt từ ngữ cảnh được cache, một bộ theo dõi chi phí tồn tại qua các lần khởi động lại process, và hàng chục module cơ sở hạ tầng cần đọc và ghi dữ liệu chia sẻ mà không import lẫn nhau.
 
-The naive approach -- a single global store -- fails immediately. If the cost tracker updated the same store that drives React re-renders, every API call would trigger a full component tree reconciliation. Infrastructure modules (bootstrap, context building, cost tracking, telemetry) cannot import React. They run before React mounts. They run after React unmounts. They run in contexts where no component tree exists at all. Putting everything into a React-aware store would create circular dependencies across the entire import graph.
+Cách tiếp cận ngây thơ — một global store duy nhất — thất bại ngay lập tức. Nếu bộ theo dõi chi phí cập nhật cùng một store điều khiển React re-render, mỗi lời gọi API sẽ kích hoạt toàn bộ điều phối cây component. Các module cơ sở hạ tầng (bootstrap, xây dựng ngữ cảnh, theo dõi chi phí, telemetry) không thể import React. Chúng chạy trước khi React mount. Chúng chạy sau khi React unmount. Chúng chạy trong các ngữ cảnh nơi không có cây component nào tồn tại. Đặt mọi thứ vào một store biết về React sẽ tạo ra các phụ thuộc vòng tròn trên toàn bộ đồ thị import.
 
-Claude Code solves this with a two-tier architecture: a mutable process singleton for infrastructure state, and a minimal reactive store for UI state. This chapter explains both tiers, the side-effect system that bridges them, and the supporting subsystems that depend on this foundation. Every subsequent chapter assumes you understand where state lives and why it lives there.
+Claude Code giải quyết điều này với kiến trúc hai tầng: một singleton process có thể thay đổi cho state cơ sở hạ tầng, và một reactive store tối giản cho state UI. Chương này giải thích cả hai tầng, hệ thống side effect kết nối chúng, và các subsystem hỗ trợ phụ thuộc vào nền tảng này. Mọi chương tiếp theo đều giả định bạn hiểu state ở đâu và tại sao nó ở đó.
 
 ---
 
-## 3.1 Bootstrap State -- The Process Singleton
+## 3.1 Bootstrap State — Singleton Process
 
-### Why a Mutable Singleton
+### Tại sao lại là Mutable Singleton
 
-The bootstrap state module (`bootstrap/state.ts`) is a single mutable object created once at process start:
+Module state bootstrap (`bootstrap/state.ts`) là một đối tượng có thể thay đổi duy nhất được tạo một lần khi process bắt đầu:
 
 ```typescript
 const STATE: State = getInitialState()
 ```
 
-The comment above this line reads: `AND ESPECIALLY HERE`. Two lines above the type definition: `DO NOT ADD MORE STATE HERE - BE JUDICIOUS WITH GLOBAL STATE`. These comments have the tone of engineers who learned the cost of an ungoverned global object the hard way.
+Chú thích phía trên dòng này có nội dung: `VÀ ĐẶC BIỆT LÀ Ở ĐÂY`. Hai dòng phía trên định nghĩa kiểu: `ĐỪNG THÊM NHIỀU STATE VÀO ĐÂY — HÃY CÂN NHẮC VỀ STATE TOÀN CỤC`. Những chú thích này mang giọng điệu của các kỹ sư đã học được cái giá của một đối tượng toàn cục không được quản lý theo cách khó khăn.
 
-A mutable singleton is the right choice here for three reasons. First, bootstrap state must be available before any framework initializes -- before React mounts, before the store is created, before plugins load. Module-scope initialization is the only mechanism that guarantees availability at import time. Second, the data is inherently process-scoped: session IDs, telemetry counters, cost accumulators, cached paths. There is no meaningful "previous state" to diff against, no subscribers to notify, no undo history. Third, the module must be a leaf in the import dependency graph. If it imported React, or the store, or any service module, it would create cycles that break the bootstrap sequence described in Chapter 2. By depending on nothing but utility types and `node:crypto`, it remains importable from anywhere.
+Một mutable singleton là lựa chọn đúng đắn ở đây vì ba lý do. Thứ nhất, state bootstrap phải có sẵn trước khi bất kỳ framework nào khởi tạo — trước khi React mount, trước khi store được tạo, trước khi các plugin tải. Khởi tạo phạm vi module là cơ chế duy nhất đảm bảo tính sẵn sàng tại thời điểm import. Thứ hai, dữ liệu vốn có phạm vi process: session ID, bộ đếm telemetry, bộ tích lũy chi phí, đường dẫn được cache. Không có "state trước đó" có ý nghĩa để diff, không có subscriber cần thông báo, không có lịch sử hoàn tác. Thứ ba, module phải là một lá trong đồ thị phụ thuộc import. Nếu nó import React, hoặc store, hoặc bất kỳ module service nào, nó sẽ tạo ra các chu kỳ phá vỡ trình tự bootstrap được mô tả trong Chương 2. Bằng cách không phụ thuộc vào gì ngoài các kiểu utility và `node:crypto`, nó vẫn có thể import từ bất cứ đâu.
 
-### The ~80 Fields
+### ~80 Trường
 
-The `State` type contains approximately 80 fields. A sampling reveals the breadth:
+Kiểu `State` chứa khoảng 80 trường. Một mẫu lấy ra tiết lộ chiều rộng:
 
-**Identity and paths** -- `originalCwd`, `projectRoot`, `cwd`, `sessionId`, `parentSessionId`. The `originalCwd` is resolved through `realpathSync` and NFC-normalized at process start. It never changes.
+**Danh tính và đường dẫn** — `originalCwd`, `projectRoot`, `cwd`, `sessionId`, `parentSessionId`. `originalCwd` được giải quyết qua `realpathSync` và chuẩn hóa NFC khi bắt đầu process. Nó không bao giờ thay đổi.
 
-**Cost and metrics** -- `totalCostUSD`, `totalAPIDuration`, `totalLinesAdded`, `totalLinesRemoved`. These accumulate monotonically through the session and persist to disk on exit.
+**Chi phí và số liệu** — `totalCostUSD`, `totalAPIDuration`, `totalLinesAdded`, `totalLinesRemoved`. Chúng tích lũy đơn điệu qua phiên và được lưu vào đĩa khi thoát.
 
-**Telemetry** -- `meter`, `sessionCounter`, `costCounter`, `tokenCounter`. OpenTelemetry handles, all nullable (null until telemetry initializes).
+**Telemetry** — `meter`, `sessionCounter`, `costCounter`, `tokenCounter`. Các handle OpenTelemetry, tất cả đều nullable (null cho đến khi telemetry khởi tạo).
 
-**Model configuration** -- `mainLoopModelOverride`, `initialMainLoopModel`. The override is set when the user changes models mid-session.
+**Cấu hình model** — `mainLoopModelOverride`, `initialMainLoopModel`. Override được đặt khi người dùng thay đổi model giữa phiên.
 
-**Session flags** -- `isInteractive`, `kairosActive`, `sessionTrustAccepted`, `hasExitedPlanMode`. Booleans that gate behavior for the session duration.
+**Cờ phiên** — `isInteractive`, `kairosActive`, `sessionTrustAccepted`, `hasExitedPlanMode`. Các boolean kiểm soát hành vi trong thời gian phiên.
 
-**Cache optimization** -- `promptCache1hAllowlist`, `promptCache1hEligible`, `systemPromptSectionCache`, `cachedClaudeMdContent`. These exist to prevent redundant computation and prompt cache busting.
+**Tối ưu hóa cache** — `promptCache1hAllowlist`, `promptCache1hEligible`, `systemPromptSectionCache`, `cachedClaudeMdContent`. Chúng tồn tại để ngăn chặn tính toán dư thừa và vỡ prompt cache.
 
-### The Getter/Setter Pattern
+### Pattern Getter/Setter
 
-The `STATE` object is never exported. All access goes through approximately 100 individual getter and setter functions:
+Đối tượng `STATE` không bao giờ được xuất. Tất cả truy cập đi qua khoảng 100 hàm getter và setter riêng lẻ:
 
 ```typescript
-// Pseudocode — illustrates the pattern
+// Pseudocode — minh họa pattern
 export function getProjectRoot(): string {
   return STATE.projectRoot
 }
 
 export function setProjectRoot(dir: string): void {
-  STATE.projectRoot = dir.normalize('NFC')  // NFC normalization on every path setter
+  STATE.projectRoot = dir.normalize('NFC')  // Chuẩn hóa NFC trên mọi path setter
 }
 ```
 
-This pattern enforces encapsulation, NFC normalization on every path setter (preventing Unicode mismatches on macOS), type narrowing, and bootstrap isolation. The trade-off is verbosity -- a hundred functions for eighty fields. But in a codebase where a stray mutation could bust a 50,000-token prompt cache, explicitness wins.
+Pattern này thực thi encapsulation, chuẩn hóa NFC trên mọi path setter (ngăn chặn sự không khớp Unicode trên macOS), thu hẹp kiểu, và cô lập bootstrap. Sự đánh đổi là sự dài dòng — một trăm hàm cho tám mươi trường. Nhưng trong một codebase nơi một mutation đi lạc có thể phá vỡ cache prompt 50.000 token, tính rõ ràng thắng.
 
-### The Signal Pattern
+### Pattern Signal
 
-Bootstrap cannot import listeners (it is a DAG leaf), so it uses a minimal pub/sub primitive called `createSignal`. The `sessionSwitched` signal has exactly one consumer: `concurrentSessions.ts`, which keeps PID files in sync. The signal is exposed as `onSessionSwitch = sessionSwitched.subscribe`, letting callers register themselves without bootstrap knowing who they are.
+Bootstrap không thể import listener (nó là lá DAG), vì vậy nó dùng một primitive pub/sub tối giản được gọi là `createSignal`. Signal `sessionSwitched` có đúng một consumer: `concurrentSessions.ts`, giữ các file PID đồng bộ. Signal được hiển thị là `onSessionSwitch = sessionSwitched.subscribe`, cho phép các caller tự đăng ký mà bootstrap không cần biết họ là ai.
 
-### The Five Sticky Latches
+### Năm Sticky Latch
 
-The most subtle fields in bootstrap state are five boolean latches that follow the same pattern: once a feature is first activated during a session, a corresponding flag stays `true` for the rest of the session. They all exist for one reason: prompt cache preservation.
+Các trường tinh tế nhất trong state bootstrap là năm boolean latch tuân theo cùng một pattern: một khi một tính năng được kích hoạt lần đầu tiên trong một phiên, một cờ tương ứng ở lại `true` cho phần còn lại của phiên. Tất cả chúng đều tồn tại vì một lý do: bảo tồn prompt cache.
 
 ```mermaid
 sequenceDiagram
-    participant U as User
+    participant U as Người dùng
     participant L as Latch
     participant C as Cache
 
-    Note over L: Initial: null (not evaluated)
-    U->>L: Activate auto mode (first time)
-    L->>L: Set to true (latched)
-    L->>C: Beta header added to cache key
-    Note over C: Cache warms with header
+    Note over L: Ban đầu: null (chưa đánh giá)
+    U->>L: Kích hoạt chế độ auto (lần đầu)
+    L->>L: Đặt thành true (đã chốt)
+    L->>C: Header beta được thêm vào cache key
+    Note over C: Cache ấm lên với header
 
-    U->>L: Deactivate auto mode
-    L->>L: Still true (latched!)
-    L->>C: Header still present
-    Note over C: Cache preserved
+    U->>L: Hủy kích hoạt chế độ auto
+    L->>L: Vẫn true (đã chốt!)
+    L->>C: Header vẫn còn
+    Note over C: Cache được bảo tồn
 
-    U->>L: Reactivate auto mode
-    L->>L: Still true
-    Note over C: No cache bust at any toggle
+    U->>L: Kích hoạt lại chế độ auto
+    L->>L: Vẫn true
+    Note over C: Không có cache bust ở bất kỳ lần bật/tắt nào
 ```
 
-Claude's API supports server-side prompt caching. When consecutive requests share the same system prompt prefix, the server reuses cached computations. But the cache key includes HTTP headers and request body fields. If a beta header appears in request N but not request N+1, the cache is busted -- even if the prompt content is identical. For a system prompt exceeding 50,000 tokens, a cache miss is expensive.
+API của Claude hỗ trợ prompt caching phía server. Khi các request liên tiếp chia sẻ cùng một tiền tố system prompt, server tái sử dụng các tính toán được cache. Nhưng cache key bao gồm HTTP header và các trường request body. Nếu một beta header xuất hiện trong request N nhưng không xuất hiện trong request N+1, cache bị phá vỡ — ngay cả khi nội dung prompt giống nhau. Đối với một system prompt vượt quá 50.000 token, một cache miss rất tốn kém.
 
-The five latches:
+Năm latch:
 
-| Latch | What It Prevents |
+| Latch | Nó Ngăn Chặn Gì |
 |-------|-----------------|
-| `afkModeHeaderLatched` | Shift+Tab auto mode toggling flips the AFK beta header on/off |
-| `fastModeHeaderLatched` | Fast mode cooldown enter/exit flips the fast mode header |
-| `cacheEditingHeaderLatched` | Remote feature flag changes bust every active user's cache |
-| `thinkingClearLatched` | Triggered on confirmed cache miss (>1h idle). Prevents re-enabling thinking blocks from busting freshly warmed cache |
-| `pendingPostCompaction` | Consume-once flag for telemetry: distinguishes compaction-induced cache misses from TTL-expiry misses |
+| `afkModeHeaderLatched` | Bật/tắt chế độ auto qua Shift+Tab làm lật header beta AFK |
+| `fastModeHeaderLatched` | Vào/thoát cooldown chế độ nhanh làm lật header chế độ nhanh |
+| `cacheEditingHeaderLatched` | Thay đổi remote feature flag phá vỡ cache của mọi người dùng đang hoạt động |
+| `thinkingClearLatched` | Được kích hoạt khi xác nhận cache miss (>1h nhàn rỗi). Ngăn kích hoạt lại thinking block khỏi phá vỡ cache mới được làm ấm |
+| `pendingPostCompaction` | Cờ consume-once cho telemetry: phân biệt cache miss do compaction với cache miss do hết TTL |
 
-All five use a three-state type: `boolean | null`. The `null` initial value means "not yet evaluated." `true` means "latched on." They never return to `null` or `false` once set to `true`. This is the defining property of a latch.
+Tất cả năm dùng kiểu ba trạng thái: `boolean | null`. Giá trị ban đầu `null` nghĩa là "chưa đánh giá." `true` nghĩa là "đã chốt bật." Chúng không bao giờ trở về `null` hoặc `false` một khi được đặt thành `true`. Đây là tính chất định nghĩa của một latch.
 
-The implementation pattern:
+Pattern triển khai:
 
 ```typescript
 function shouldSendBetaHeader(featureCurrentlyActive: boolean): boolean {
   const latched = getAfkModeHeaderLatched()
-  if (latched === true) return true       // Already latched -- always send
+  if (latched === true) return true       // Đã chốt — luôn gửi
   if (featureCurrentlyActive) {
-    setAfkModeHeaderLatched(true)          // First activation -- latch it
+    setAfkModeHeaderLatched(true)          // Kích hoạt lần đầu — chốt nó
     return true
   }
-  return false                             // Never activated -- don't send
+  return false                             // Chưa bao giờ kích hoạt — không gửi
 }
 ```
 
-Why not just always send all beta headers? Because headers are part of the cache key. Sending an unrecognized header creates a different cache namespace. The latch ensures you only enter a cache namespace when you actually need it, then stay there.
+Tại sao không luôn gửi tất cả beta header? Vì header là một phần của cache key. Gửi một header không được nhận dạng tạo ra một không gian tên cache khác. Latch đảm bảo bạn chỉ vào một không gian tên cache khi bạn thực sự cần nó, sau đó ở lại đó.
 
 ---
 
-## 3.2 AppState -- The Reactive Store
+## 3.2 AppState — Reactive Store
 
-### The 34-Line Implementation
+### Triển khai 34 Dòng
 
-The UI state store lives in `state/store.ts`:
+UI state store nằm trong `state/store.ts`:
 
-The store implementation is approximately 30 lines: a closure over a `state` variable, an `Object.is` equality check to prevent spurious updates, synchronous listener notification, and an `onChange` callback for side effects. The skeleton looks like:
+Triển khai store khoảng 30 dòng: một closure trên biến `state`, kiểm tra bình đẳng `Object.is` để ngăn chặn các cập nhật giả, thông báo listener đồng bộ, và một callback `onChange` cho side effect. Skeleton trông như:
 
 ```typescript
-// Pseudocode — illustrates the pattern
+// Pseudocode — minh họa pattern
 function makeStore(initial, onTransition) {
   let current = initial
   const subs = new Set()
   return {
     read:      () => current,
-    update:    (fn) => { /* Object.is guard, then notify */ },
+    update:    (fn) => { /* Guard Object.is, sau đó thông báo */ },
     subscribe: (cb) => { subs.add(cb); return () => subs.delete(cb) },
   }
 }
 ```
 
-Thirty-four lines. No middleware, no devtools, no time-travel debugging, no action types. Just a closure over a mutable variable, a Set of listeners, and an `Object.is` equality check. This is Zustand without the library.
+Ba mươi bốn dòng. Không middleware, không devtools, không time-travel debugging, không action type. Chỉ là một closure trên một biến có thể thay đổi, một Set listener, và một kiểm tra bình đẳng `Object.is`. Đây là Zustand không có thư viện.
 
-The design decisions worth examining:
+Các quyết định thiết kế đáng xem xét:
 
-**Updater function pattern.** There is no `setState(newValue)` -- only `setState((prev) => next)`. Every mutation receives the current state and must produce the next state, eliminating stale-state bugs from concurrent mutations.
+**Pattern hàm updater.** Không có `setState(newValue)` — chỉ có `setState((prev) => next)`. Mọi mutation nhận state hiện tại và phải tạo ra state tiếp theo, loại bỏ các lỗi stale-state từ mutation đồng thời.
 
-**`Object.is` equality check.** If the updater returns the same reference, the mutation is a no-op. No listeners fire. No side effects run. Critical for performance -- components that spread-and-set without changing values produce no re-renders.
+**Kiểm tra bình đẳng `Object.is`.** Nếu updater trả về cùng một tham chiếu, mutation là no-op. Không có listener nào kích hoạt. Không có side effect nào chạy. Quan trọng cho hiệu năng — các component spread-and-set mà không thay đổi giá trị không tạo ra re-render.
 
-**`onChange` fires before listeners.** The optional `onChange` callback receives both old and new state and fires synchronously before any subscriber is notified. This is used for side effects (Section 3.4) that must complete before the UI re-renders.
+**`onChange` kích hoạt trước listener.** Callback `onChange` tùy chọn nhận cả state cũ và mới và kích hoạt đồng bộ trước khi bất kỳ subscriber nào được thông báo. Điều này được dùng cho side effect (Mục 3.4) phải hoàn thành trước khi UI re-render.
 
-**No middleware, no devtools.** This is not an oversight. When your store needs exactly three operations (get, set, subscribe), an `Object.is` equality check, and a synchronous `onChange` hook, 34 lines of code you own is better than a dependency. You control the exact semantics. You can read the entire implementation in thirty seconds.
+**Không middleware, không devtools.** Đây không phải là sự bỏ sót. Khi store của bạn cần chính xác ba thao tác (get, set, subscribe), kiểm tra bình đẳng `Object.is`, và hook `onChange` đồng bộ, 34 dòng code bạn sở hữu tốt hơn một dependency. Bạn kiểm soát ngữ nghĩa chính xác. Bạn có thể đọc toàn bộ triển khai trong ba mươi giây.
 
-### The AppState Type
+### Kiểu AppState
 
-The `AppState` type (~452 lines) is the shape of everything the UI needs to render. It is wrapped in `DeepImmutable<>` for most fields, with explicit exclusions for fields containing function types:
+Kiểu `AppState` (~452 dòng) là hình dạng của mọi thứ UI cần để render. Nó được bao bởi `DeepImmutable<>` cho hầu hết các trường, với các ngoại lệ rõ ràng cho các trường chứa kiểu hàm:
 
 ```typescript
 export type AppState = DeepImmutable<{
   settings: SettingsJson
   verbose: boolean
-  // ... ~150 more fields
+  // ... ~150 trường nữa
 }> & {
-  tasks: { [taskId: string]: TaskState }  // Contains abort controllers
+  tasks: { [taskId: string]: TaskState }  // Chứa abort controller
   agentNameRegistry: Map<string, AgentId>
 }
 ```
 
-The intersection type lets most fields be deeply immutable while exempting fields that hold functions, Maps, and mutable refs. Full immutability is the default, with surgical escape hatches where the type system would fight the runtime semantics.
+Kiểu giao nhau cho phép hầu hết các trường bất biến sâu trong khi miễn trừ các trường giữ hàm, Map, và mutable ref. Tính bất biến đầy đủ là mặc định, với các lối thoát phẫu thuật nơi hệ thống kiểu sẽ chiến đấu với ngữ nghĩa runtime.
 
-### React Integration
+### Tích hợp React
 
-The store integrates with React through `useSyncExternalStore`:
+Store tích hợp với React qua `useSyncExternalStore`:
 
 ```typescript
-// Standard React pattern — useSyncExternalStore with a selector
+// Pattern React chuẩn — useSyncExternalStore với selector
 export function useAppState<T>(selector: (state: AppState) => T): T {
   const store = useContext(AppStoreContext)
   return useSyncExternalStore(
@@ -184,122 +184,122 @@ export function useAppState<T>(selector: (state: AppState) => T): T {
 }
 ```
 
-The selector must return an existing sub-object reference (not a freshly constructed object) for `Object.is` comparison to prevent unnecessary re-renders. If you write `useAppState(s => ({ a: s.a, b: s.b }))`, every render produces a new object reference, and the component re-renders on every state change. This is the same constraint Zustand users face -- cheaper comparisons, but the selector author must understand reference identity.
+Selector phải trả về một tham chiếu sub-object hiện có (không phải một đối tượng mới được xây dựng) để so sánh `Object.is` ngăn chặn re-render không cần thiết. Nếu bạn viết `useAppState(s => ({ a: s.a, b: s.b }))`, mỗi lần render tạo ra một tham chiếu đối tượng mới, và component re-render trên mỗi thay đổi state. Đây là ràng buộc tương tự mà người dùng Zustand phải đối mặt — so sánh rẻ hơn, nhưng tác giả selector phải hiểu tính đồng nhất tham chiếu.
 
 ---
 
-## 3.3 How the Two Tiers Relate
+## 3.3 Cách Hai Tầng Liên quan
 
-The two tiers communicate through explicit, narrow interfaces.
+Hai tầng giao tiếp qua các interface rõ ràng, hẹp.
 
 ```mermaid
 graph TD
-    RC["React Components"] -->|subscribe via useSyncExternalStore| AS["AppState Store<br/>(reactive, immutable snapshots)"]
-    AS -->|onChange writes| BS["Bootstrap STATE<br/>(mutable singleton, no dependencies)"]
-    BS -->|reads during init| AS
-    BS -->|read imperatively by| API["API Client"]
-    BS -->|read imperatively by| CT["Cost Tracker"]
-    BS -->|read imperatively by| CB["Context Builder"]
+    RC["React Component"] -->|subscribe qua useSyncExternalStore| AS["AppState Store<br/>(reactive, snapshot bất biến)"]
+    AS -->|onChange ghi vào| BS["Bootstrap STATE<br/>(singleton có thể thay đổi, không phụ thuộc)"]
+    BS -->|đọc trong init| AS
+    BS -->|đọc imperatively bởi| API["API Client"]
+    BS -->|đọc imperatively bởi| CT["Cost Tracker"]
+    BS -->|đọc imperatively bởi| CB["Context Builder"]
 
     style BS fill:#ffd,stroke:#333
     style AS fill:#dfd,stroke:#333
     style RC fill:#ddf,stroke:#333
 ```
 
-Bootstrap state flows into AppState during initialization: `getDefaultAppState()` reads settings from disk (which bootstrap helped locate), checks feature flags (which bootstrap evaluated), and sets the initial model (which bootstrap resolved from CLI args and settings).
+State bootstrap chảy vào AppState trong quá trình khởi tạo: `getDefaultAppState()` đọc cài đặt từ đĩa (mà bootstrap đã giúp định vị), kiểm tra feature flag (mà bootstrap đã đánh giá), và đặt model ban đầu (mà bootstrap đã giải quyết từ CLI args và cài đặt).
 
-AppState flows back to bootstrap state through side effects: when the user changes the model, `onChangeAppState` calls `setMainLoopModelOverride()` in bootstrap. When settings change, credential caches in bootstrap are cleared.
+AppState chảy trở lại state bootstrap qua side effect: khi người dùng thay đổi model, `onChangeAppState` gọi `setMainLoopModelOverride()` trong bootstrap. Khi cài đặt thay đổi, các cache thông tin xác thực trong bootstrap được xóa.
 
-But the two tiers never share a reference. A module that imports bootstrap state does not need to know about React. A component that reads AppState does not need to know about the process singleton.
+Nhưng hai tầng không bao giờ chia sẻ tham chiếu. Một module import state bootstrap không cần biết về React. Một component đọc AppState không cần biết về singleton process.
 
-A concrete example clarifies the data flow. When the user types `/model claude-sonnet-4`:
+Một ví dụ cụ thể làm rõ luồng dữ liệu. Khi người dùng gõ `/model claude-sonnet-4`:
 
-1. The command handler calls `store.setState(prev => ({ ...prev, mainLoopModel: 'claude-sonnet-4' }))`
-2. The store's `Object.is` check detects a change
-3. `onChangeAppState` fires, detects the model changed, calls `setMainLoopModelOverride()` (updates bootstrap) and `updateSettingsForSource()` (persists to disk)
-4. All store subscribers fire -- React components re-render to show the new model name
-5. The next API call reads the model from `getMainLoopModelOverride()` in bootstrap state
+1. Command handler gọi `store.setState(prev => ({ ...prev, mainLoopModel: 'claude-sonnet-4' }))`
+2. Kiểm tra `Object.is` của store phát hiện thay đổi
+3. `onChangeAppState` kích hoạt, phát hiện model đã thay đổi, gọi `setMainLoopModelOverride()` (cập nhật bootstrap) và `updateSettingsForSource()` (lưu vào đĩa)
+4. Tất cả subscriber của store kích hoạt — các React component re-render để hiển thị tên model mới
+5. Lời gọi API tiếp theo đọc model từ `getMainLoopModelOverride()` trong state bootstrap
 
-Steps 1-4 are synchronous. The API client in step 5 may run seconds later. But it reads from bootstrap state (updated in step 3), not from AppState. This is the two-tier handoff: the UI store is the source of truth for what the user chose, but bootstrap state is the source of truth for what the API client uses.
+Bước 1-4 là đồng bộ. API client trong bước 5 có thể chạy vài giây sau. Nhưng nó đọc từ state bootstrap (được cập nhật trong bước 3), không phải từ AppState. Đây là sự chuyển giao hai tầng: UI store là nguồn sự thật về những gì người dùng đã chọn, nhưng state bootstrap là nguồn sự thật về những gì API client dùng.
 
-The DAG property -- bootstrap depends on nothing, AppState depends on bootstrap for init, React depends on AppState -- is enforced by an ESLint rule that prevents `bootstrap/state.ts` from importing modules outside its allowed set.
-
----
-
-## 3.4 Side Effects: onChangeAppState
-
-The `onChange` callback is where the two tiers synchronize. Every `setState` call triggers `onChangeAppState`, which receives both previous and new state and decides what external effects to fire.
-
-**Permission mode sync** is the primary use case. Prior to this centralized handler, permission mode was synced to the remote session (CCR) by only 2 of 8+ mutation paths. The other six -- Shift+Tab cycling, dialog options, slash commands, rewind, bridge callbacks -- all mutated AppState without telling CCR. The external metadata drifted out of sync.
-
-The fix: stop scattering notifications across mutation sites and instead hook the diff in one place. The comment in the source code lists every mutation path that was broken and notes that "the scattered callsites above need zero changes." This is the architectural benefit of centralized side effects -- coverage is structural, not manual.
-
-**Model changes** keep bootstrap state in sync with what the UI renders. **Settings changes** clear credential caches and re-apply environment variables. **Verbose toggle** and **expanded view** are persisted to global config.
-
-The pattern -- centralized side effects on a diffable state transition -- is essentially the Observer pattern applied at the granularity of a state diff rather than individual events. It scales better than scattered event emissions because the number of side effects grows much more slowly than the number of mutation sites.
+Thuộc tính DAG — bootstrap không phụ thuộc vào gì, AppState phụ thuộc vào bootstrap để init, React phụ thuộc vào AppState — được thực thi bởi một quy tắc ESLint ngăn `bootstrap/state.ts` import các module ngoài bộ được cho phép.
 
 ---
 
-## 3.5 Context Building
+## 3.4 Side Effect: onChangeAppState
 
-Three memoized async functions in `context.ts` build the system prompt context prepended to every conversation. Each is computed once per session, not per turn.
+Callback `onChange` là nơi hai tầng đồng bộ. Mỗi lời gọi `setState` kích hoạt `onChangeAppState`, nhận cả state trước và mới và quyết định những hiệu ứng bên ngoài nào cần kích hoạt.
 
-`getGitStatus` runs five git commands in parallel (`Promise.all`), producing a block with the current branch, default branch, recent commits, and working tree status. The `--no-optional-locks` flag prevents git from taking write locks that could interfere with concurrent git operations in another terminal.
+**Đồng bộ chế độ quyền hạn** là trường hợp sử dụng chính. Trước handler tập trung này, chế độ quyền hạn được đồng bộ với phiên remote (CCR) chỉ bởi 2 trong 8+ đường mutation. Sáu đường kia — chu kỳ Shift+Tab, tùy chọn hộp thoại, lệnh slash, rewind, callback bridge — tất cả đều thay đổi AppState mà không báo cho CCR. Metadata bên ngoài bị trôi khỏi đồng bộ.
 
-`getUserContext` loads CLAUDE.md content and caches it in bootstrap state via `setCachedClaudeMdContent`. This cache breaks a circular dependency: the auto-mode classifier needs CLAUDE.md content, but CLAUDE.md loading goes through the filesystem, which goes through permissions, which calls the classifier. By caching in bootstrap state (a DAG leaf), the cycle is broken.
+Cách sửa: ngừng rải rác thông báo qua các mutation site và thay vào đó hook diff ở một nơi. Chú thích trong source code liệt kê mọi đường mutation bị hỏng và lưu ý rằng "các callsite rải rác phía trên không cần thay đổi gì." Đây là lợi ích kiến trúc của side effect tập trung — phạm vi bao phủ là cấu trúc, không phải thủ công.
 
-All three context functions use Lodash's `memoize` (compute once, cache forever) rather than TTL-based caching. The reasoning: if git status were re-computed every 5 minutes, the change would bust the server-side prompt cache. The system prompt even tells the model: "This is the git status at the start of the conversation. Note that this status is a snapshot in time."
+**Thay đổi model** giữ state bootstrap đồng bộ với những gì UI render. **Thay đổi cài đặt** xóa cache thông tin xác thực và áp dụng lại biến môi trường. **Bật/tắt verbose** và **chế độ xem mở rộng** được lưu vào cấu hình toàn cục.
 
----
-
-## 3.6 Cost Tracking
-
-Every API response flows through `addToTotalSessionCost`, which accumulates per-model usage, updates bootstrap state, reports to OpenTelemetry, and recursively processes advisor tool usage (nested model calls within a response).
-
-Cost state survives process restarts through save-and-restore to a project config file. The session ID is used as a guard -- costs are only restored if the persisted session ID matches the session being resumed.
-
-Histograms use reservoir sampling (Algorithm R) to maintain bounded memory while accurately representing distributions. The 1,024-entry reservoir produces p50, p95, and p99 percentiles. Why not a simple running average? Because averages hide distribution shape. A session where 95% of API calls take 200ms and 5% take 10 seconds has the same average as one where all calls take 690ms, but the user experience is radically different.
+Pattern — side effect tập trung trên một chuyển tiếp state có thể diff — về cơ bản là pattern Observer được áp dụng ở granularity của state diff thay vì các sự kiện riêng lẻ. Nó mở rộng tốt hơn các event emission rải rác vì số lượng side effect tăng chậm hơn nhiều so với số lượng mutation site.
 
 ---
 
-## 3.7 What We Learned
+## 3.5 Xây dựng Ngữ cảnh
 
-The codebase has grown from a simple CLI to a system with ~450 lines of state type definitions, ~80 fields of process state, a side-effect system, multiple persistence boundaries, and cache optimization latches. None of this was designed upfront. The sticky latches were added when cache busting became a measurable cost problem. The `onChange` handler was centralized when 6 of 8 permission sync paths were discovered to be broken. The CLAUDE.md cache was added when a circular dependency emerged.
+Ba hàm async được memoize trong `context.ts` xây dựng ngữ cảnh system prompt được thêm vào trước mọi cuộc trò chuyện. Mỗi hàm được tính một lần mỗi phiên, không phải mỗi lượt.
 
-This is the natural growth pattern of state in a complex application. The two-tier architecture provides enough structure to contain the growth -- new bootstrap fields do not affect React rendering, new AppState fields do not create import cycles -- while remaining flexible enough to accommodate patterns that were not anticipated in the original design.
+`getGitStatus` chạy năm lệnh git song song (`Promise.all`), tạo ra một khối với nhánh hiện tại, nhánh mặc định, các commit gần đây, và trạng thái working tree. Cờ `--no-optional-locks` ngăn git lấy write lock có thể can thiệp vào các thao tác git đồng thời trong terminal khác.
+
+`getUserContext` tải nội dung CLAUDE.md và cache nó trong state bootstrap qua `setCachedClaudeMdContent`. Cache này phá vỡ một phụ thuộc vòng tròn: bộ phân loại auto-mode cần nội dung CLAUDE.md, nhưng tải CLAUDE.md đi qua hệ thống file, qua quyền hạn, qua bộ phân loại. Bằng cách cache trong state bootstrap (lá DAG), chu kỳ bị phá vỡ.
+
+Tất cả ba hàm ngữ cảnh dùng `memoize` của Lodash (tính một lần, cache mãi mãi) thay vì caching dựa trên TTL. Lý luận: nếu trạng thái git được tính lại mỗi 5 phút, thay đổi sẽ phá vỡ server-side prompt cache. System prompt thậm chí nói với model: "Đây là trạng thái git khi bắt đầu cuộc trò chuyện. Lưu ý rằng trạng thái này là một snapshot trong thời gian."
 
 ---
 
-## 3.8 State Architecture Summary
+## 3.6 Theo dõi Chi phí
 
-| Property | Bootstrap State | AppState |
+Mọi phản hồi API chạy qua `addToTotalSessionCost`, tích lũy sử dụng theo model, cập nhật state bootstrap, báo cáo cho OpenTelemetry, và đệ quy xử lý sử dụng advisor tool (các lời gọi model lồng nhau trong một phản hồi).
+
+State chi phí tồn tại qua các lần khởi động lại process qua lưu-và-khôi phục vào file cấu hình dự án. Session ID được dùng như một guard — chi phí chỉ được khôi phục nếu session ID được lưu trữ khớp với phiên đang được tiếp tục.
+
+Histogram dùng reservoir sampling (Thuật toán R) để duy trì bộ nhớ bị ràng buộc trong khi biểu diễn chính xác các phân phối. Reservoir 1.024 mục tạo ra các phân vị p50, p95, và p99. Tại sao không phải một trung bình chạy đơn giản? Vì trung bình ẩn hình dạng phân phối. Một phiên nơi 95% lời gọi API mất 200ms và 5% mất 10 giây có cùng trung bình như một phiên nơi tất cả các lời gọi mất 690ms, nhưng trải nghiệm người dùng hoàn toàn khác.
+
+---
+
+## 3.7 Những gì Chúng ta Học được
+
+Codebase đã phát triển từ một CLI đơn giản thành một hệ thống với ~450 dòng định nghĩa kiểu state, ~80 trường state process, một hệ thống side effect, nhiều ranh giới persistence, và các latch tối ưu hóa cache. Không có thứ gì trong số này được thiết kế sẵn. Các sticky latch được thêm khi phá vỡ cache trở thành một vấn đề chi phí có thể đo lường. Handler `onChange` được tập trung khi 6 trong 8 đường đồng bộ quyền hạn được phát hiện là bị hỏng. Cache CLAUDE.md được thêm khi một phụ thuộc vòng tròn xuất hiện.
+
+Đây là pattern tăng trưởng tự nhiên của state trong một ứng dụng phức tạp. Kiến trúc hai tầng cung cấp đủ cấu trúc để chứa sự tăng trưởng — các trường bootstrap mới không ảnh hưởng đến React rendering, các trường AppState mới không tạo ra chu kỳ import — trong khi vẫn đủ linh hoạt để phù hợp với các pattern không được dự đoán trong thiết kế ban đầu.
+
+---
+
+## 3.8 Tóm tắt Kiến trúc State
+
+| Thuộc tính | Bootstrap State | AppState |
 |---|---|---|
-| **Location** | Module-scope singleton | React context |
-| **Mutability** | Mutable through setters | Immutable snapshots via updater |
-| **Subscribers** | Signal (pub/sub) for specific events | `useSyncExternalStore` for React |
-| **Availability** | Import time (before React) | After provider mounts |
-| **Persistence** | Process exit handlers | Via onChange to disk |
-| **Equality** | N/A (imperative reads) | `Object.is` reference check |
-| **Dependencies** | DAG leaf (imports nothing) | Imports types from across codebase |
-| **Test reset** | `resetStateForTests()` | Create new store instance |
-| **Primary consumers** | API client, cost tracker, context builder | React components, side effects |
+| **Vị trí** | Singleton phạm vi module | React context |
+| **Khả năng thay đổi** | Có thể thay đổi qua setter | Snapshot bất biến qua updater |
+| **Subscriber** | Signal (pub/sub) cho sự kiện cụ thể | `useSyncExternalStore` cho React |
+| **Tính sẵn sàng** | Thời điểm import (trước React) | Sau khi provider mount |
+| **Persistence** | Process exit handler | Qua onChange ra đĩa |
+| **Bình đẳng** | N/A (đọc imperative) | Kiểm tra tham chiếu `Object.is` |
+| **Phụ thuộc** | Lá DAG (không import gì) | Import kiểu từ khắp codebase |
+| **Reset kiểm thử** | `resetStateForTests()` | Tạo instance store mới |
+| **Consumer chính** | API client, cost tracker, context builder | React component, side effect |
 
 ---
 
-## Apply This
+## Áp dụng Điều này
 
-**Separate state by access pattern, not by domain.** Session ID belongs in the singleton not because it is "infrastructure" in the abstract, but because it must be readable before React mounts and writable without notifying subscribers. Permission mode belongs in the reactive store because changing it must trigger re-renders and side effects. Let the access pattern drive the tier, and the architecture follows naturally.
+**Tách state theo pattern truy cập, không theo domain.** Session ID thuộc về singleton không phải vì nó là "cơ sở hạ tầng" theo nghĩa trừu tượng, mà vì nó phải có thể đọc trước khi React mount và có thể ghi mà không thông báo subscriber. Chế độ quyền hạn thuộc về reactive store vì thay đổi nó phải kích hoạt re-render và side effect. Hãy để pattern truy cập quyết định tầng, và kiến trúc theo sau tự nhiên.
 
-**The sticky latch pattern.** Any system that interacts with a cache (prompt cache, CDN, query cache) faces the same problem: feature toggles that change the cache key mid-session cause invalidation. Once a feature is activated, its cache key contribution stays active for the session. The three-state type (`boolean | null`, meaning "not evaluated / on / never off") makes the intent self-documenting. Especially valuable when the cache is not under your control.
+**Pattern sticky latch.** Bất kỳ hệ thống nào tương tác với cache (prompt cache, CDN, query cache) đều phải đối mặt với cùng vấn đề: bật/tắt tính năng thay đổi cache key giữa phiên gây ra invalidation. Một khi một tính năng được kích hoạt, đóng góp cache key của nó ở lại hoạt động cho phiên. Kiểu ba trạng thái (`boolean | null`, nghĩa là "chưa đánh giá / bật / không bao giờ tắt") làm cho ý định tự mô tả. Đặc biệt có giá trị khi cache không nằm trong tầm kiểm soát của bạn.
 
-**Centralize side effects on state diffs.** When multiple code paths can change the same state, do not scatter notifications across mutation sites. Hook the store's `onChange` callback and detect which fields changed. Coverage becomes structural (any mutation triggers the effect) rather than manual (each mutation site must remember to notify).
+**Tập trung side effect trên state diff.** Khi nhiều code path có thể thay đổi cùng một state, đừng rải rác thông báo qua các mutation site. Hook callback `onChange` của store và phát hiện trường nào đã thay đổi. Phạm vi bao phủ trở thành cấu trúc (bất kỳ mutation nào kích hoạt hiệu ứng) thay vì thủ công (mỗi mutation site phải nhớ thông báo).
 
-**Prefer 34 lines you own over a library you do not.** When your requirements are exactly get, set, subscribe, and a change callback, a minimal implementation gives you full control over the semantics. In a system where state management bugs can cost real money, that transparency has value. The key insight is recognizing when you do *not* need a library.
+**Ưu tiên 34 dòng bạn sở hữu hơn thư viện bạn không sở hữu.** Khi yêu cầu của bạn chính xác là get, set, subscribe, và một change callback, một triển khai tối giản cho bạn toàn quyền kiểm soát ngữ nghĩa. Trong một hệ thống nơi các lỗi quản lý state có thể tốn tiền thực, sự minh bạch đó có giá trị. Điểm mấu chốt là nhận ra khi bạn *không* cần thư viện.
 
-**Use process exit as a persistence boundary with intention.** Multiple subsystems persist state on process exit. The trade-off is explicit: non-graceful termination (SIGKILL, OOM) loses accumulated data. This is acceptable because the data is diagnostic, not transactional, and writing to disk on every state change would be too expensive for counters that increment hundreds of times per session.
+**Dùng process exit như ranh giới persistence có chủ ý.** Nhiều subsystem lưu state khi process thoát. Sự đánh đổi là rõ ràng: kết thúc không duyên dáng (SIGKILL, OOM) mất dữ liệu tích lũy. Điều này có thể chấp nhận được vì dữ liệu là chẩn đoán, không phải giao dịch, và viết vào đĩa trên mỗi thay đổi state sẽ quá tốn kém cho các bộ đếm tăng hàng trăm lần mỗi phiên.
 
 ---
 
-The two-tier architecture established in this chapter -- bootstrap singleton for infrastructure, reactive store for UI, side effects bridging them -- is the foundation that every subsequent chapter builds on. The conversation loop (Chapter 4) reads context from the memoized builders. The tool system (Chapter 5) checks permissions from AppState. The agent system (Chapter 8) creates task entries in AppState while tracking costs in bootstrap state. Understanding where state lives, and why, is prerequisite to understanding how any of these systems work.
+Kiến trúc hai tầng được thiết lập trong chương này — singleton bootstrap cho cơ sở hạ tầng, reactive store cho UI, side effect bắc cầu chúng — là nền tảng mà mọi chương tiếp theo xây dựng trên. Vòng lặp hội thoại (Chương 4) đọc ngữ cảnh từ các builder được memoize. Hệ thống tool (Chương 5) kiểm tra quyền hạn từ AppState. Hệ thống agent (Chương 8) tạo các mục task trong AppState trong khi theo dõi chi phí trong state bootstrap. Hiểu state ở đâu, và tại sao, là điều kiện tiên quyết để hiểu cách bất kỳ hệ thống nào trong số này hoạt động.
 
-Some fields straddle the boundary. The main loop model exists in both tiers: `mainLoopModel` in AppState (for UI rendering) and `mainLoopModelOverride` in bootstrap state (for API client consumption). The `onChangeAppState` handler keeps them synchronized. This duplication is the cost of the two-tier split. But the alternative -- having the API client import the React store, or having React components read from the process singleton -- would violate the dependency direction that keeps the architecture sound. A small amount of controlled duplication, bridged by a centralized synchronization point, is preferable to a tangled dependency graph.
+Một số trường nằm ở ranh giới. Model vòng lặp chính tồn tại ở cả hai tầng: `mainLoopModel` trong AppState (để render UI) và `mainLoopModelOverride` trong state bootstrap (để API client tiêu thụ). Handler `onChangeAppState` giữ chúng đồng bộ. Sự trùng lặp này là cái giá của sự tách tầng hai. Nhưng sự thay thế — API client import React store, hay React component đọc từ singleton process — sẽ vi phạm hướng phụ thuộc giữ cho kiến trúc vững chắc. Một lượng nhỏ sự trùng lặp có kiểm soát, được bắc cầu bởi một điểm đồng bộ tập trung, tốt hơn một đồ thị phụ thuộc rối rắm.

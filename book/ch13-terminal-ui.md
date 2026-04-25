@@ -1,91 +1,91 @@
-# Chapter 13: The Terminal UI
+# Chương 13: Terminal UI
 
-## Why Build a Custom Renderer?
+## Tại Sao Phải Xây Dựng Một Renderer Tùy Chỉnh?
 
-The terminal is not a browser. There is no DOM, no CSS engine, no compositor, no retained-mode graphics pipeline. There is a stream of bytes going to stdout and a stream of bytes coming from stdin. Everything between those two streams -- layout, styling, diffing, hit-testing, scrolling, selection -- has to be invented from scratch.
+Terminal không phải là trình duyệt. Không có DOM, không có CSS engine, không có compositor, không có pipeline đồ họa retained-mode. Chỉ có một luồng byte gửi tới stdout và một luồng byte đến từ stdin. Mọi thứ nằm giữa hai luồng đó -- layout, styling, diffing, hit-testing, scrolling, selection -- đều phải được tạo ra từ đầu.
 
-Claude Code needs a reactive UI. It has a prompt input, streaming markdown output, permission dialogs, progress spinners, scrollable message lists, search highlighting, and a vim-mode editor. React is the obvious choice for declaring this kind of component tree. But React needs a host environment to render into, and terminals do not provide one.
+Claude Code cần một UI phản ứng (reactive). Nó có một prompt input, streaming markdown output, các dialog xin quyền, progress spinner, danh sách tin nhắn có thể cuộn, tìm kiếm với highlight, và một trình soạn thảo vim-mode. React là lựa chọn hiển nhiên để khai báo kiểu component tree này. Nhưng React cần một môi trường host để render vào, và terminal không cung cấp điều đó.
 
-Ink is the standard answer: a React renderer for terminals, built on Yoga for flexbox layout. Claude Code started with Ink, then forked it beyond recognition. The stock version allocates one JavaScript object per cell per frame -- on a 200x120 terminal, that is 24,000 objects created and garbage-collected every 16ms. It diffs at the string level, comparing entire rows of ANSI-encoded text. It has no concept of blit optimization, no double buffering, no cell-level dirty tracking. For a simple CLI dashboard refreshing once per second, this is fine. For an LLM agent streaming tokens at 60fps while the user scrolls through a conversation with hundreds of messages, it is a non-starter.
+Ink là câu trả lời chuẩn: một React renderer dành cho terminal, xây dựng trên Yoga để bố cục flexbox. Claude Code bắt đầu với Ink, sau đó đã fork nó đến mức không còn nhận ra được nữa. Phiên bản gốc cấp phát một đối tượng JavaScript cho mỗi cell trên mỗi frame -- trên terminal 200x120, đó là 24.000 đối tượng được tạo ra và thu gom rác (garbage-collected) mỗi 16ms. Nó so sánh sự khác biệt (diff) ở cấp độ chuỗi, so sánh toàn bộ hàng văn bản được mã hóa ANSI. Nó không có khái niệm về tối ưu hóa blit, không có double buffering, không có dirty tracking ở cấp cell. Đối với một dashboard CLI đơn giản làm mới mỗi giây, điều này không sao. Nhưng đối với một LLM agent streaming token ở 60fps trong khi người dùng cuộn qua cuộc trò chuyện với hàng trăm tin nhắn, đó là điều không thể chấp nhận.
 
-What remains in Claude Code is a custom rendering engine that shares Ink's conceptual DNA -- React reconciler, Yoga layout, ANSI output -- but reimplements the critical path: packed typed arrays instead of object-per-cell, pool-based string interning instead of string-per-frame, double-buffered rendering with cell-level diffing, and an optimizer that merges adjacent terminal writes into minimal escape sequences.
+Những gì còn lại trong Claude Code là một rendering engine tùy chỉnh chia sẻ DNA khái niệm của Ink -- React reconciler, Yoga layout, ANSI output -- nhưng tái triển khai con đường quan trọng: typed array được đóng gói thay vì object-per-cell, string interning dựa trên pool thay vì string-per-frame, double-buffered rendering với cell-level diffing, và một bộ tối ưu hóa hợp nhất các lần ghi terminal liền kề thành các escape sequence tối thiểu.
 
-The result runs at 60fps on a 200-column terminal while streaming tokens from Claude. To understand how, we need to examine four layers: the custom DOM that React reconciles against, the rendering pipeline that converts that DOM into terminal output, the pool-based memory management that keeps the system alive for hours-long sessions without drowning in garbage collection, and the component architecture that ties it all together.
+Kết quả chạy ở 60fps trên terminal 200 cột trong khi streaming token từ Claude. Để hiểu cách thức, chúng ta cần xem xét bốn lớp: custom DOM mà React reconcile đối chiếu, rendering pipeline chuyển đổi DOM đó thành terminal output, quản lý bộ nhớ dựa trên pool giúp hệ thống hoạt động trong các phiên kéo dài hàng giờ mà không bị nhấn chìm bởi garbage collection, và kiến trúc component gắn kết tất cả lại với nhau.
 
 ---
 
-## The Custom DOM
+## Custom DOM
 
-React's reconciler needs something to reconcile against. In the browser, that's the DOM. In Claude Code's terminal, it is a custom in-memory tree with seven element types and one text node type.
+React's reconciler cần thứ gì đó để đối chiếu (reconcile) với. Trong trình duyệt, đó là DOM. Trong terminal của Claude Code, đó là một cây in-memory tùy chỉnh với bảy kiểu phần tử và một kiểu text node.
 
-The element types map directly to terminal rendering concepts:
+Các kiểu phần tử ánh xạ trực tiếp đến các khái niệm terminal rendering:
 
-- **`ink-root`** -- the document root, one per Ink instance
-- **`ink-box`** -- a flexbox container, the terminal equivalent of a `<div>`
-- **`ink-text`** -- a text node with a Yoga measure function for word wrapping
-- **`ink-virtual-text`** -- nested styled text inside another text node (automatically promoted from `ink-text` when inside a text context)
-- **`ink-link`** -- a hyperlink, rendered via OSC 8 escape sequences
-- **`ink-progress`** -- a progress indicator
-- **`ink-raw-ansi`** -- pre-rendered ANSI content with known dimensions, used for syntax-highlighted code blocks
+- **`ink-root`** -- gốc tài liệu (document root), một phần tử cho mỗi Ink instance
+- **`ink-box`** -- một flexbox container, tương đương terminal của `<div>`
+- **`ink-text`** -- một text node với hàm đo lường Yoga để xuống dòng (word wrapping)
+- **`ink-virtual-text`** -- văn bản có style lồng nhau bên trong một text node khác (tự động được thăng cấp từ `ink-text` khi nằm trong ngữ cảnh văn bản)
+- **`ink-link`** -- một hyperlink, được render qua các escape sequence OSC 8
+- **`ink-progress`** -- một chỉ báo tiến trình (progress indicator)
+- **`ink-raw-ansi`** -- nội dung ANSI được render sẵn với các kích thước đã biết, được dùng cho các code block được syntax-highlighted
 
-Each `DOMElement` carries the state that the rendering pipeline needs:
+Mỗi `DOMElement` mang trạng thái mà rendering pipeline cần:
 
 ```typescript
-// Illustrative — actual interface extends this significantly
+// Minh họa — interface thực tế mở rộng điều này đáng kể
 interface DOMElement {
-  yogaNode: YogaNode;           // Flexbox layout node
-  style: Styles;                // CSS-like properties mapped to Yoga
+  yogaNode: YogaNode;           // Node bố cục Flexbox
+  style: Styles;                // Thuộc tính dạng CSS được ánh xạ tới Yoga
   attributes: Map<string, DOMNodeAttribute>;
   childNodes: (DOMElement | TextNode)[];
-  dirty: boolean;               // Needs re-rendering
-  _eventHandlers: EventHandlerMap; // Separated from attributes
-  scrollTop: number;            // Imperative scroll state
+  dirty: boolean;               // Cần re-rendering
+  _eventHandlers: EventHandlerMap; // Tách biệt khỏi attributes
+  scrollTop: number;            // Trạng thái scroll theo lệnh
   pendingScrollDelta: number;
   stickyScroll: boolean;
-  debugOwnerChain?: string;     // React component stack for debug
+  debugOwnerChain?: string;     // React component stack để debug
 }
 ```
 
-The separation of `_eventHandlers` from `attributes` is deliberate. In React, handler identity changes on every render (unless manually memoized). If handlers were stored as attributes, every render would mark the node dirty and trigger a full repaint. By storing them separately, the reconciler's `commitUpdate` can update handlers without dirtying the node.
+Việc tách `_eventHandlers` khỏi `attributes` là có chủ đích. Trong React, danh tính của handler thay đổi trên mỗi lần render (trừ khi được memoize thủ công). Nếu handler được lưu dưới dạng attributes, mỗi lần render sẽ đánh dấu node là dirty và kích hoạt một lần repaint toàn bộ. Bằng cách lưu chúng riêng biệt, `commitUpdate` của reconciler có thể cập nhật handler mà không làm dirty node.
 
-The `markDirty()` function is the bridge between DOM mutations and the rendering pipeline. When any node's content changes, `markDirty()` walks up through every ancestor, setting `dirty = true` on each element and calling `yogaNode.markDirty()` on leaf text nodes. This is how a single character change in a deeply nested text node schedules a re-render of the entire path to the root -- but only that path. Sibling subtrees remain clean and can be blitted from the previous frame.
+Hàm `markDirty()` là cầu nối giữa các DOM mutation và rendering pipeline. Khi nội dung của bất kỳ node nào thay đổi, `markDirty()` đi lên qua từng tổ tiên, đặt `dirty = true` trên mỗi phần tử và gọi `yogaNode.markDirty()` trên các leaf text node. Đây là cách một thay đổi ký tự đơn trong một text node lồng sâu lên lịch re-render toàn bộ đường dẫn đến gốc -- nhưng chỉ con đường đó thôi. Các subtree anh em vẫn sạch và có thể được blit từ frame trước.
 
-The `ink-raw-ansi` element type deserves special mention. When a code block has already been syntax-highlighted (producing ANSI escape sequences), re-parsing those sequences to extract characters and styles would be wasteful. Instead, the pre-highlighted content is wrapped in an `ink-raw-ansi` node with `rawWidth` and `rawHeight` attributes that tell Yoga the exact dimensions. The rendering pipeline writes the raw ANSI content directly to the output buffer without decomposing it into individual styled characters. This makes syntax-highlighted code blocks essentially zero-cost after the initial highlighting pass -- the most expensive visual element in the UI is also the cheapest to render.
+Kiểu phần tử `ink-raw-ansi` đáng được đề cập đặc biệt. Khi một code block đã được syntax-highlighted (tạo ra các escape sequence ANSI), việc phân tích lại các sequence đó để trích xuất ký tự và style sẽ rất lãng phí. Thay vào đó, nội dung đã được highlight trước được bọc trong một node `ink-raw-ansi` với các thuộc tính `rawWidth` và `rawHeight` cho Yoga biết kích thước chính xác. Rendering pipeline ghi nội dung ANSI thô trực tiếp vào output buffer mà không phân rã nó thành các ký tự có style riêng lẻ. Điều này làm cho các code block được syntax-highlighted về cơ bản là zero-cost sau lần highlight đầu tiên -- phần tử hình ảnh tốn kém nhất trong UI cũng là phần rẻ nhất để render.
 
-The `ink-text` node's measure function is worth understanding because it runs inside Yoga's layout pass, which is synchronous and blocking. The function receives the available width and must return the text's dimensions. It performs word wrapping (respecting the `wrap` style prop: `wrap`, `truncate`, `truncate-start`, `truncate-middle`), accounts for grapheme cluster boundaries (so it does not split a multi-codepoint emoji across lines), measures CJK double-width characters correctly (each counts as 2 columns), and strips ANSI escape codes from the width calculation (escape sequences have zero visual width). All of this must complete in microseconds per node, because a conversation with 50 visible text nodes means 50 measure function calls per layout pass.
+Hàm đo lường của node `ink-text` đáng được hiểu vì nó chạy bên trong lần pass bố cục của Yoga, vốn là đồng bộ và chặn. Hàm nhận chiều rộng có sẵn và phải trả về kích thước của văn bản. Nó thực hiện word wrapping (tôn trọng thuộc tính style `wrap`: `wrap`, `truncate`, `truncate-start`, `truncate-middle`), tính đến ranh giới grapheme cluster (để không tách một emoji nhiều codepoint qua các dòng), đo các ký tự CJK có chiều rộng gấp đôi một cách chính xác (mỗi ký tự đếm là 2 cột), và loại bỏ các escape code ANSI khỏi tính toán chiều rộng (escape sequence có chiều rộng hiển thị bằng không). Tất cả điều này phải hoàn thành trong vài microsecond mỗi node, bởi vì một cuộc trò chuyện với 50 text node hiển thị có nghĩa là 50 lần gọi hàm đo lường mỗi lần pass bố cục.
 
 ---
 
-## The React Fiber Container
+## React Fiber Container
 
-The reconciler bridge uses `react-reconciler` to create a custom host config. This is the same API that React DOM and React Native use. The key difference: Claude Code runs in `ConcurrentRoot` mode.
+Cầu nối reconciler sử dụng `react-reconciler` để tạo một host config tùy chỉnh. Đây là API giống như React DOM và React Native sử dụng. Điểm khác biệt chính: Claude Code chạy ở chế độ `ConcurrentRoot`.
 
 ```typescript
 createContainer(rootNode, ConcurrentRoot, ...)
 ```
 
-ConcurrentRoot enables React's concurrent features -- Suspense for lazy-loaded syntax highlighting, transitions for non-blocking state updates during streaming. The alternative, `LegacyRoot`, would force synchronous rendering and block the event loop during heavy markdown re-parses.
+ConcurrentRoot kích hoạt các tính năng concurrent của React -- Suspense để lazy-load syntax highlighting, transitions cho các state update không chặn trong khi streaming. Thay thế, `LegacyRoot`, sẽ buộc rendering đồng bộ và chặn event loop trong quá trình phân tích lại markdown nặng.
 
-The host config methods map React operations to the custom DOM:
+Các phương thức host config ánh xạ các hoạt động React vào custom DOM:
 
-- **`createInstance(type, props)`** creates a `DOMElement` via `createNode()`, applies initial styles and attributes, attaches event handlers, and captures the React component owner chain for debug attribution. The owner chain is stored as `debugOwnerChain` and used by the `CLAUDE_CODE_DEBUG_REPAINTS` mode to attribute full-screen resets to specific components
-- **`createTextInstance(text)`** creates a `TextNode` -- but only if we are inside a text context. The reconciler enforces that raw strings must be wrapped in `<Text>`. Attempting to create a text node outside a text context throws, catching a class of bugs at reconciliation time rather than at render time
-- **`commitUpdate(node, type, oldProps, newProps)`** diffs old and new props via a shallow comparison, then applies only what changed. Styles, attributes, and event handlers each have their own update path. The diff function returns `undefined` if nothing changed, avoiding unnecessary DOM mutations entirely
-- **`removeChild(parent, child)`** removes the node from the tree, recursively frees Yoga nodes (calling `unsetMeasureFunc()` before `free()` to avoid accessing freed WASM memory), and notifies the focus manager
-- **`hideInstance(node)` / `unhideInstance(node)`** toggles `isHidden` and switches the Yoga node between `Display.None` and `Display.Flex`. This is React's mechanism for Suspense fallback transitions
-- **`resetAfterCommit(container)`** is the critical hook: it calls `rootNode.onComputeLayout()` to run Yoga, then `rootNode.onRender()` to schedule the terminal paint
+- **`createInstance(type, props)`** tạo một `DOMElement` qua `createNode()`, áp dụng các style và attribute ban đầu, gắn event handler, và ghi lại chuỗi owner React component để gán nhãn debug. Chuỗi owner được lưu dưới dạng `debugOwnerChain` và được sử dụng bởi chế độ `CLAUDE_CODE_DEBUG_REPAINTS` để gán các lần full-screen reset cho các component cụ thể
+- **`createTextInstance(text)`** tạo một `TextNode` -- nhưng chỉ khi chúng ta đang ở trong ngữ cảnh văn bản. Reconciler buộc các chuỗi thô phải được bọc trong `<Text>`. Cố gắng tạo một text node bên ngoài ngữ cảnh văn bản sẽ gây ra lỗi, bắt một loại lỗi tại thời điểm reconciliation thay vì thời điểm render
+- **`commitUpdate(node, type, oldProps, newProps)`** so sánh props cũ và mới qua shallow comparison, sau đó chỉ áp dụng những gì đã thay đổi. Style, attribute và event handler đều có con đường cập nhật riêng. Hàm diff trả về `undefined` nếu không có gì thay đổi, hoàn toàn tránh các DOM mutation không cần thiết
+- **`removeChild(parent, child)`** xóa node khỏi cây, đệ quy giải phóng các Yoga node (gọi `unsetMeasureFunc()` trước `free()` để tránh truy cập bộ nhớ WASM đã được giải phóng), và thông báo cho focus manager
+- **`hideInstance(node)` / `unhideInstance(node)`** chuyển đổi `isHidden` và chuyển đổi Yoga node giữa `Display.None` và `Display.Flex`. Đây là cơ chế của React cho các chuyển đổi Suspense fallback
+- **`resetAfterCommit(container)`** là hook quan trọng: nó gọi `rootNode.onComputeLayout()` để chạy Yoga, rồi `rootNode.onRender()` để lên lịch sơn (paint) terminal
 
-The reconciler tracks two performance counters per commit cycle: Yoga layout time (`lastYogaMs`) and total commit time (`lastCommitMs`). These flow into the `FrameEvent` that the Ink class reports, enabling performance monitoring in production.
+Reconciler theo dõi hai bộ đếm hiệu suất cho mỗi chu kỳ commit: thời gian bố cục Yoga (`lastYogaMs`) và tổng thời gian commit (`lastCommitMs`). Chúng chảy vào `FrameEvent` mà lớp Ink báo cáo, cho phép giám sát hiệu suất trong môi trường production.
 
-The event system mirrors the browser's capture/bubble model. A `Dispatcher` class implements full event propagation with three phases: capture (root to target), at-target, and bubble (target to root). Event types map to React scheduling priorities -- discrete for keyboard and click (highest priority, processed immediately), continuous for scroll and resize (can be deferred). The dispatcher wraps all event processing in `reconciler.discreteUpdates()` for proper React batching.
+Hệ thống sự kiện phản chiếu mô hình capture/bubble của trình duyệt. Một lớp `Dispatcher` triển khai lan truyền sự kiện đầy đủ với ba giai đoạn: capture (từ root đến target), at-target, và bubble (từ target đến root). Các kiểu sự kiện ánh xạ đến các mức ưu tiên lên lịch của React -- discrete cho keyboard và click (ưu tiên cao nhất, được xử lý ngay lập tức), continuous cho scroll và resize (có thể bị trì hoãn). Dispatcher bọc tất cả xử lý sự kiện trong `reconciler.discreteUpdates()` để batching React đúng cách.
 
-When you press a key in the terminal, the resulting `KeyboardEvent` is dispatched through the custom DOM tree, bubbling from the focused element up to the root exactly as a keyboard event would bubble through browser DOM elements. Any handler along the path can call `stopPropagation()` or `preventDefault()`, and the semantics are identical to the browser specification.
+Khi bạn nhấn một phím trong terminal, `KeyboardEvent` kết quả được dispatch qua cây custom DOM, nổi bọt (bubbling) từ phần tử được focus lên root giống như cách một keyboard event nổi bọt qua các phần tử DOM trình duyệt. Bất kỳ handler nào trên đường dẫn đều có thể gọi `stopPropagation()` hoặc `preventDefault()`, và ngữ nghĩa hoàn toàn giống với đặc tả trình duyệt.
 
 ---
 
-## The Rendering Pipeline
+## Rendering Pipeline
 
-Every frame traverses seven stages, each timed individually:
+Mỗi frame đi qua bảy giai đoạn, mỗi giai đoạn được tính thời gian riêng:
 
 ```mermaid
 flowchart LR
@@ -96,81 +96,81 @@ flowchart LR
     E --> F[Optimize]
     F --> G["Write to stdout<br/>(BSU/ESU atomic)"]
 
-    C -.->|"blit fast path<br/>skips unchanged subtrees"| E
+    C -.->|"blit fast path<br/>bỏ qua subtree không thay đổi"| E
 
     style A fill:#e3f2fd
     style G fill:#e8f5e9
 ```
 
-Each stage is timed individually and reported in `FrameEvent.phases`. This per-stage instrumentation is essential for diagnosing performance issues: when a frame takes 30ms, you need to know whether the bottleneck is Yoga re-measuring text (stage 2), the renderer walking a large dirty subtree (stage 3), or stdout backpressure from a slow terminal (stage 7). The answer determines the fix.
+Mỗi giai đoạn được tính thời gian riêng và báo cáo trong `FrameEvent.phases`. Công cụ đo lường theo từng giai đoạn này rất cần thiết để chẩn đoán các vấn đề hiệu suất: khi một frame mất 30ms, bạn cần biết liệu điểm nghẽn cổ chai (bottleneck) là Yoga đang đo lại văn bản (giai đoạn 2), renderer đang duyệt một subtree dirty lớn (giai đoạn 3), hay áp suất ngược stdout từ một terminal chậm (giai đoạn 7). Câu trả lời quyết định cách khắc phục.
 
-**Stage 1: React commit and Yoga layout.** The reconciler processes state updates and calls `resetAfterCommit`. This sets the root node's width to `terminalColumns` and runs `yogaNode.calculateLayout()`. Yoga computes the entire flexbox tree in one pass, following the CSS flexbox specification: it resolves flex-grow, flex-shrink, padding, margin, gap, alignment, and wrapping across all nodes. The results -- `getComputedWidth()`, `getComputedHeight()`, `getComputedLeft()`, `getComputedTop()` -- are cached per node. For `ink-text` nodes, Yoga calls the custom measure function (`measureTextNode`) during layout, which computes text dimensions via word wrapping and grapheme measurement. This is the most expensive per-node operation: it must handle Unicode grapheme clusters, CJK double-width characters, emoji sequences, and ANSI escape codes embedded in text content.
+**Giai đoạn 1: React commit và Yoga layout.** Reconciler xử lý các state update và gọi `resetAfterCommit`. Điều này đặt chiều rộng của root node thành `terminalColumns` và chạy `yogaNode.calculateLayout()`. Yoga tính toán toàn bộ cây flexbox trong một lần pass, theo đặc tả CSS flexbox: nó giải quyết flex-grow, flex-shrink, padding, margin, gap, alignment và wrapping trên tất cả các node. Kết quả -- `getComputedWidth()`, `getComputedHeight()`, `getComputedLeft()`, `getComputedTop()` -- được cache theo từng node. Đối với các node `ink-text`, Yoga gọi hàm đo lường tùy chỉnh (`measureTextNode`) trong quá trình bố cục, tính toán kích thước văn bản qua word wrapping và grapheme measurement. Đây là thao tác tốn kém nhất per-node: nó phải xử lý Unicode grapheme cluster, ký tự CJK có chiều rộng gấp đôi, chuỗi emoji và các escape code ANSI được nhúng trong nội dung văn bản.
 
-**Stage 2: DOM-to-screen.** The renderer walks the DOM tree depth-first, writing characters and styles into a `Screen` buffer. Each character becomes a packed cell. The output is a complete frame: every cell on the terminal has a defined character, style, and width.
+**Giai đoạn 2: DOM-to-screen.** Renderer duyệt cây DOM theo chiều sâu (depth-first), ghi ký tự và style vào buffer `Screen`. Mỗi ký tự trở thành một cell được đóng gói. Đầu ra là một frame hoàn chỉnh: mỗi cell trên terminal có một ký tự, style và chiều rộng được xác định.
 
-**Stage 3: Overlay.** Text selection and search highlighting modify the screen buffer in-place, flipping style IDs on matching cells. Selection applies inverse video to create the familiar "highlighted text" appearance. Search highlighting applies a more aggressive visual treatment: inverse + yellow foreground + bold + underline for the current match, inverse only for other matches. This contaminates the buffer -- tracked by a `prevFrameContaminated` flag so the next frame knows to skip the blit fast-path. The contamination is a deliberate tradeoff: modifying the buffer in-place avoids allocating a separate overlay buffer (saving 48KB on a 200x120 terminal), at the cost of one full-damage frame after the overlay is cleared.
+**Giai đoạn 3: Overlay.** Text selection và search highlighting sửa đổi screen buffer trực tiếp (in-place), lật style ID trên các cell phù hợp. Selection áp dụng inverse video để tạo ra giao diện "văn bản được highlight" quen thuộc. Search highlighting áp dụng xử lý hình ảnh mạnh hơn: inverse + vàng foreground + đậm + gạch chân cho match hiện tại, chỉ inverse cho các match khác. Điều này làm nhiễm buffer -- được theo dõi bởi flag `prevFrameContaminated` để frame tiếp theo biết bỏ qua blit fast-path. Sự nhiễm này là một đánh đổi có chủ đích: sửa đổi buffer trực tiếp tránh cấp phát một overlay buffer riêng biệt (tiết kiệm 48KB trên terminal 200x120), với chi phí là một frame full-damage sau khi overlay được xóa.
 
-**Stage 4: Diff.** The new screen is compared cell-by-cell against the front frame's screen. Only changed cells produce output. The comparison is two integer comparisons per cell (the two packed `Int32` words), and the diff walks the damage rectangle rather than the full screen. On a steady-state frame (only a spinner ticking), this might produce patches for 3 cells out of 24,000. Each patch is a `{ type: 'stdout', content: string }` object containing the cursor-move sequence and the ANSI-encoded cell content.
+**Giai đoạn 4: Diff.** Screen mới được so sánh cell-by-cell với screen của front frame. Chỉ các cell đã thay đổi mới tạo ra đầu ra. So sánh là hai phép so sánh số nguyên mỗi cell (hai word `Int32` được đóng gói), và diff duyệt vùng tổn thương (damage rectangle) thay vì toàn màn hình. Trên một frame steady-state (chỉ có spinner tích tắc), điều này có thể tạo ra các patch cho 3 cell trong số 24.000. Mỗi patch là một đối tượng `{ type: 'stdout', content: string }` chứa sequence di chuyển con trỏ và nội dung cell được mã hóa ANSI.
 
-**Stage 5: Optimize.** Adjacent patches on the same row are merged into a single write. Redundant cursor moves are eliminated -- if patch N ends at column 10 and patch N+1 starts at column 11, the cursor is already in the right position and no move sequence is needed. Style transitions are pre-serialized via the `StylePool.transition()` cache, so changing from "bold red" to "dim green" is a single cached string lookup rather than a diff-and-serialize operation. The optimizer typically reduces the byte count by 30-50% compared to naive per-cell output.
+**Giai đoạn 5: Optimize.** Các patch liền kề trên cùng một hàng được hợp nhất thành một lần ghi duy nhất. Các di chuyển con trỏ dư thừa được loại bỏ -- nếu patch N kết thúc ở cột 10 và patch N+1 bắt đầu ở cột 11, con trỏ đã ở đúng vị trí và không cần sequence di chuyển nào. Các chuyển đổi style được serialize sẵn qua cache `StylePool.transition()`, vì vậy chuyển từ "đậm đỏ" sang "mờ xanh" là một lần tra cứu chuỗi được cache thay vì thao tác diff-and-serialize. Bộ tối ưu hóa thường giảm số byte đi 30-50% so với đầu ra per-cell ngây thơ.
 
-**Stage 6: Write.** The optimized patches are serialized to ANSI escape sequences and written to stdout in a single `write()` call, wrapped in synchronous update markers (BSU/ESU) on terminals that support them. BSU (Begin Synchronized Update, `ESC [ ? 2026 h`) tells the terminal to buffer all following output, and ESU (`ESC [ ? 2026 l`) tells it to flush. This eliminates visible tearing on terminals that support the protocol -- the entire frame appears atomically.
+**Giai đoạn 6: Write.** Các patch được tối ưu hóa được serialize thành các escape sequence ANSI và ghi vào stdout trong một lần gọi `write()` duy nhất, được bọc trong các marker cập nhật đồng bộ (BSU/ESU) trên các terminal hỗ trợ chúng. BSU (Begin Synchronized Update, `ESC [ ? 2026 h`) bảo terminal buffer tất cả đầu ra tiếp theo, và ESU (`ESC [ ? 2026 l`) bảo nó flush. Điều này loại bỏ hiện tượng tearing hiển thị trên các terminal hỗ trợ giao thức -- toàn bộ frame xuất hiện một cách nguyên tử.
 
-Every frame reports its timing breakdown via a `FrameEvent` object:
+Mỗi frame báo cáo thông tin thời gian của nó qua một đối tượng `FrameEvent`:
 
 ```typescript
 interface FrameEvent {
   durationMs: number;
   phases: {
     renderer: number;    // DOM-to-screen
-    diff: number;        // Screen comparison
-    optimize: number;    // Patch merging
-    write: number;       // stdout write
-    yoga: number;        // Layout computation
+    diff: number;        // So sánh Screen
+    optimize: number;    // Hợp nhất Patch
+    write: number;       // Ghi stdout
+    yoga: number;        // Tính toán Layout
   };
-  yogaVisited: number;   // Nodes traversed
-  yogaMeasured: number;  // Nodes that ran measure()
-  yogaCacheHits: number; // Nodes with cached layout
-  flickers: FlickerEvent[];  // Full-reset attributions
+  yogaVisited: number;   // Các node đã duyệt
+  yogaMeasured: number;  // Các node đã chạy measure()
+  yogaCacheHits: number; // Các node có layout được cache
+  flickers: FlickerEvent[];  // Gán nhãn cho full-reset
 }
 ```
 
-When `CLAUDE_CODE_DEBUG_REPAINTS` is enabled, full-screen resets are attributed to their source React component via `findOwnerChainAtRow()`. This is the terminal equivalent of React DevTools' "Highlight Updates" -- it shows you which component caused the entire screen to repaint, which is the most expensive thing that can happen in the rendering pipeline.
+Khi `CLAUDE_CODE_DEBUG_REPAINTS` được bật, các lần full-screen reset được gán cho component React nguồn của chúng qua `findOwnerChainAtRow()`. Đây là tương đương terminal của "Highlight Updates" trong React DevTools -- nó cho bạn thấy component nào đã gây ra toàn bộ màn hình repaint, đây là điều tốn kém nhất có thể xảy ra trong rendering pipeline.
 
-The blit optimization deserves special attention. When a node is not dirty and its position has not changed since the previous frame (checked via a node cache), the renderer copies cells directly from `prevScreen` to the current screen instead of re-rendering the subtree. This makes steady-state frames extremely cheap -- on a typical frame where only a spinner is ticking, the blit covers 99% of the screen and only the spinner's 3-4 cells are re-rendered from scratch.
+Tối ưu hóa blit xứng đáng được chú ý đặc biệt. Khi một node không dirty và vị trí của nó không thay đổi kể từ frame trước (kiểm tra qua node cache), renderer sao chép cell trực tiếp từ `prevScreen` sang màn hình hiện tại thay vì re-render subtree. Điều này làm cho các frame steady-state cực kỳ rẻ -- trên một frame điển hình chỉ có spinner tích tắc, blit bao phủ 99% màn hình và chỉ 3-4 cell của spinner được re-render từ đầu.
 
-The blit is disabled under three conditions:
+Blit bị vô hiệu hóa trong ba điều kiện:
 
-1. **`prevFrameContaminated` is true** -- the selection overlay or a search highlight modified the front frame's screen buffer in-place, so those cells cannot be trusted as the "correct" previous state
-2. **An absolute-positioned node was removed** -- absolute positioning means the node could have painted over non-sibling cells, and those cells need to be re-rendered from the elements that actually own them
-3. **Layout shifted** -- any node's cached position differs from its current computed position, meaning the blit would copy cells to the wrong coordinates
+1. **`prevFrameContaminated` là true** -- selection overlay hoặc search highlight đã sửa đổi buffer màn hình của front frame trực tiếp, vì vậy các cell đó không thể được tin tưởng là trạng thái "chính xác" trước đó
+2. **Một node được định vị tuyệt đối đã bị xóa** -- định vị tuyệt đối có nghĩa là node có thể đã sơn lên các cell không phải anh em, và các cell đó cần được re-render từ các phần tử thực sự sở hữu chúng
+3. **Layout đã thay đổi** -- vị trí cache của bất kỳ node nào khác với vị trí được tính toán hiện tại của nó, nghĩa là blit sẽ sao chép cell đến tọa độ sai
 
-The damage rectangle (`screen.damage`) tracks the bounding box of all written cells during rendering. The diff only examines rows within this rectangle, skipping entirely unchanged regions. On a 120-row terminal where a streaming message occupies rows 80-100, the diff checks 20 rows instead of 120 -- a 6x reduction in comparison work.
+Vùng tổn thương (`screen.damage`) theo dõi hộp giới hạn của tất cả các cell được ghi trong quá trình rendering. Diff chỉ kiểm tra các hàng trong hình chữ nhật này, bỏ qua hoàn toàn các vùng không thay đổi. Trên terminal 120 hàng, nơi một tin nhắn streaming chiếm các hàng 80-100, diff kiểm tra 20 hàng thay vì 120 -- giảm 6 lần lượng công việc so sánh.
 
 ---
 
-## Double-Buffer Rendering and Frame Scheduling
+## Double-Buffer Rendering và Frame Scheduling
 
-The Ink class maintains two frame buffers:
+Lớp Ink duy trì hai frame buffer:
 
 ```typescript
-private frontFrame: Frame;  // Currently displayed on terminal
-private backFrame: Frame;   // Being rendered into
+private frontFrame: Frame;  // Hiện đang hiển thị trên terminal
+private backFrame: Frame;   // Đang được render vào
 ```
 
-Each `Frame` contains:
+Mỗi `Frame` chứa:
 
-- `screen: Screen` -- the cell buffer (packed `Int32Array`)
-- `viewport: Size` -- terminal dimensions at render time
-- `cursor: { x, y, visible }` -- where to park the terminal cursor
-- `scrollHint` -- DECSTBM (scroll region) optimization hint for alt-screen mode
-- `scrollDrainPending` -- whether a ScrollBox has remaining scroll delta to process
+- `screen: Screen` -- cell buffer (packed `Int32Array`)
+- `viewport: Size` -- kích thước terminal tại thời điểm render
+- `cursor: { x, y, visible }` -- nơi đậu con trỏ terminal
+- `scrollHint` -- gợi ý tối ưu hóa DECSTBM (vùng cuộn) cho chế độ alt-screen
+- `scrollDrainPending` -- liệu ScrollBox có delta cuộn còn lại để xử lý hay không
 
-After each render, the frames swap: `backFrame = frontFrame; frontFrame = newFrame`. The old front frame becomes the next back frame, providing the `prevScreen` for blit optimization and the baseline for cell-level diffing.
+Sau mỗi lần render, các frame hoán đổi: `backFrame = frontFrame; frontFrame = newFrame`. Front frame cũ trở thành back frame tiếp theo, cung cấp `prevScreen` để tối ưu hóa blit và baseline cho cell-level diffing.
 
-This double-buffer design eliminates allocation. Instead of creating a new `Screen` every frame, the renderer reuses the back frame's buffer. The swap is a pointer assignment. The pattern is borrowed from graphics programming, where double buffering prevents tearing by ensuring the display reads from a complete frame while the renderer writes to the other. In the terminal context, tearing is not the concern (the BSU/ESU protocol handles that); the concern is GC pressure from allocating and discarding `Screen` objects containing 48KB+ of typed arrays every 16ms.
+Thiết kế double-buffer này loại bỏ việc cấp phát. Thay vì tạo một `Screen` mới mỗi frame, renderer tái sử dụng buffer của back frame. Hoán đổi là một phép gán con trỏ. Pattern này được mượn từ lập trình đồ họa, nơi double buffering ngăn tearing bằng cách đảm bảo màn hình đọc từ một frame hoàn chỉnh trong khi renderer ghi vào frame kia. Trong bối cảnh terminal, tearing không phải là mối lo ngại (giao thức BSU/ESU xử lý điều đó); mối lo ngại là áp lực GC từ việc cấp phát và loại bỏ các đối tượng `Screen` chứa 48KB+ typed array mỗi 16ms.
 
-Render scheduling uses lodash `throttle` at 16ms (approximately 60fps), with leading and trailing edges enabled:
+Lên lịch render sử dụng lodash `throttle` ở 16ms (xấp xỉ 60fps), với leading và trailing edge được bật:
 
 ```typescript
 const deferredRender = () => queueMicrotask(this.onRender);
@@ -180,32 +180,32 @@ this.scheduleRender = throttle(deferredRender, FRAME_INTERVAL_MS, {
 });
 ```
 
-The microtask deferral is not accidental. `resetAfterCommit` runs before React's layout effects phase. If the renderer ran synchronously here, it would miss cursor declarations set in `useLayoutEffect`. The microtask runs after layout effects but within the same event-loop tick -- the terminal sees a single, consistent frame.
+Việc trì hoãn microtask không phải là ngẫu nhiên. `resetAfterCommit` chạy trước giai đoạn layout effect của React. Nếu renderer chạy đồng bộ ở đây, nó sẽ bỏ lỡ các khai báo con trỏ được đặt trong `useLayoutEffect`. Microtask chạy sau layout effect nhưng trong cùng một event-loop tick -- terminal thấy một frame duy nhất, nhất quán.
 
-For scroll operations, a separate `setTimeout` at 4ms (FRAME_INTERVAL_MS >> 2) provides faster scroll frames without interfering with the throttle. Scroll mutations bypass React entirely: `ScrollBox.scrollBy()` mutates DOM node properties directly, calls `markDirty()`, and schedules a render via microtask. No React state update, no reconciliation overhead, no re-rendering of the entire message list for a single wheel event.
+Đối với các thao tác cuộn, một `setTimeout` riêng biệt ở 4ms (FRAME_INTERVAL_MS >> 2) cung cấp các frame cuộn nhanh hơn mà không ảnh hưởng đến throttle. Các scroll mutation bỏ qua React hoàn toàn: `ScrollBox.scrollBy()` mutate thuộc tính DOM node trực tiếp, gọi `markDirty()`, và lên lịch render qua microtask. Không có React state update, không có reconciliation overhead, không có re-rendering toàn bộ danh sách tin nhắn cho một sự kiện wheel đơn.
 
-**Resize handling** is synchronous, not debounced. When the terminal resizes, `handleResize` updates dimensions immediately to keep layout consistent. For alt-screen mode, it resets frame buffers and defers `ERASE_SCREEN` into the next atomic BSU/ESU paint block rather than writing it immediately. Writing the erase synchronously would leave the screen blank for the ~80ms the render takes; deferring it into the atomic block means old content stays visible until the new frame is fully ready.
+**Xử lý Resize** là đồng bộ, không bị debounce. Khi terminal resize, `handleResize` cập nhật kích thước ngay lập tức để giữ layout nhất quán. Đối với chế độ alt-screen, nó reset các frame buffer và trì hoãn `ERASE_SCREEN` vào khối paint BSU/ESU nguyên tử tiếp theo thay vì ghi nó ngay lập tức. Ghi lệnh xóa đồng bộ sẽ để lại màn hình trống trong ~80ms render mất; trì hoãn nó vào khối nguyên tử có nghĩa là nội dung cũ vẫn hiển thị cho đến khi frame mới sẵn sàng hoàn toàn.
 
-**Alt-screen management** adds another layer. The `AlternateScreen` component enters DEC 1049 alternate screen buffer on mount, constraining height to terminal rows. It uses `useInsertionEffect` -- not `useLayoutEffect` -- to ensure the `ENTER_ALT_SCREEN` escape sequence reaches the terminal before the first render frame. Using `useLayoutEffect` would be too late: the first frame would render to the main screen buffer, producing a visible flash before the switch. `useInsertionEffect` runs before layout effects and before the browser (or terminal) would paint, making the transition seamless.
+**Quản lý Alt-screen** thêm một lớp khác. Component `AlternateScreen` nhập vào DEC 1049 alternate screen buffer khi mount, giới hạn chiều cao ở số hàng terminal. Nó sử dụng `useInsertionEffect` -- không phải `useLayoutEffect` -- để đảm bảo escape sequence `ENTER_ALT_SCREEN` đến terminal trước frame render đầu tiên. Sử dụng `useLayoutEffect` sẽ quá muộn: frame đầu tiên sẽ render vào main screen buffer, tạo ra một flash hiển thị trước khi chuyển đổi. `useInsertionEffect` chạy trước layout effect và trước khi trình duyệt (hoặc terminal) sẽ paint, làm cho quá trình chuyển đổi liền mạch.
 
 ---
 
-## Pool-Based Memory: Why Interning Matters
+## Bộ Nhớ Dựa Trên Pool: Tại Sao Interning Quan Trọng
 
-A 200-column by 120-row terminal has 24,000 cells. If each cell were a JavaScript object with a `char` string, a `style` string, and a `hyperlink` string, that is 72,000 string allocations per frame -- plus 24,000 object allocations for the cells themselves. At 60fps, that is 5.76 million allocations per second. V8's garbage collector can handle this, but not without pauses that show up as dropped frames. The GC pauses are typically 1-5ms, but they are unpredictable: they might hit during a streaming token update, causing a visible stutter exactly when the user is watching the output.
+Một terminal 200 cột x 120 hàng có 24.000 cell. Nếu mỗi cell là một đối tượng JavaScript với một chuỗi `char`, một chuỗi `style`, và một chuỗi `hyperlink`, đó là 72.000 cấp phát chuỗi mỗi frame -- cộng với 24.000 cấp phát đối tượng cho chính các cell. Ở 60fps, đó là 5,76 triệu cấp phát mỗi giây. Garbage collector của V8 có thể xử lý điều này, nhưng không phải không có các pause xuất hiện dưới dạng dropped frame. Các GC pause thường là 1-5ms, nhưng chúng không thể đoán trước: chúng có thể xảy ra trong quá trình cập nhật token streaming, gây ra giật hình hiển thị đúng lúc người dùng đang xem đầu ra.
 
-Claude Code eliminates this entirely with packed typed arrays and three interning pools. The result: zero per-frame object allocations for the cell buffer. The only allocations are in the pools themselves (amortized, since most characters and styles are interned on the first frame and reused thereafter) and in the patch strings produced by the diff (unavoidable, since stdout.write requires string or Buffer arguments).
+Claude Code loại bỏ hoàn toàn điều này với typed array được đóng gói và ba pool interning. Kết quả: không có cấp phát đối tượng per-frame cho cell buffer. Các cấp phát duy nhất là trong chính các pool (được phân bổ, vì hầu hết ký tự và style được intern ở frame đầu tiên và tái sử dụng sau đó) và trong các chuỗi patch được tạo ra bởi diff (không thể tránh, vì stdout.write yêu cầu đối số string hoặc Buffer).
 
-**The cell layout** uses two `Int32` words per cell, stored in a contiguous `Int32Array`:
+**Bố cục cell** sử dụng hai word `Int32` mỗi cell, được lưu trữ trong một `Int32Array` liên tiếp:
 
 ```
-word0: charId        (32 bits, index into CharPool)
+word0: charId        (32 bit, chỉ mục vào CharPool)
 word1: styleId[31:17] | hyperlinkId[16:2] | width[1:0]
 ```
 
-A parallel `BigInt64Array` view over the same buffer enables bulk operations -- clearing a row is a single `fill()` call on 64-bit words instead of zeroing individual fields.
+Một view `BigInt64Array` song song trên cùng buffer cho phép các thao tác hàng loạt -- xóa một hàng là một lần gọi `fill()` trên các word 64-bit thay vì zeroing các trường riêng lẻ.
 
-**CharPool** interns character strings to integer IDs. It has a fast path for ASCII: a 128-entry `Int32Array` maps character codes directly to pool indices, avoiding the `Map` lookup entirely. Multi-byte characters (emoji, CJK ideographs) fall through to a `Map<string, number>`. Index 0 is always space, index 1 is always empty string.
+**CharPool** intern các chuỗi ký tự thành các ID số nguyên. Nó có fast path cho ASCII: một `Int32Array` 128 phần tử ánh xạ các mã ký tự trực tiếp đến các chỉ mục pool, hoàn toàn tránh tra cứu `Map`. Các ký tự nhiều byte (emoji, chữ tượng hình CJK) rơi xuống một `Map<string, number>`. Chỉ mục 0 luôn là space, chỉ mục 1 luôn là chuỗi rỗng.
 
 ```typescript
 export class CharPool {
@@ -224,60 +224,60 @@ export class CharPool {
         return index
       }
     }
-    // Map fallback for multi-byte characters
+    // Map fallback cho ký tự nhiều byte
     ...
   }
 }
 ```
 
-**StylePool** interns arrays of ANSI style codes to integer IDs. The clever part: bit 0 of each ID encodes whether the style has a visible effect on space characters (background color, inverse, underline). Foreground-only styles get even IDs; styles visible on spaces get odd IDs. This lets the renderer skip invisible spaces with a single bitmask check -- `if (!(styleId & 1) && charId === 0) continue` -- without looking up the style definition. The pool also caches pre-serialized ANSI transition strings between any two style IDs, so transitioning from "bold red" to "dim green" is a cached string concatenation, not a diff-and-serialize operation.
+**StylePool** intern các mảng mã style ANSI thành các ID số nguyên. Điểm thông minh: bit 0 của mỗi ID mã hóa liệu style có hiệu ứng hiển thị trên các ký tự space hay không (màu nền, inverse, underline). Các style chỉ foreground nhận ID chẵn; các style hiển thị trên space nhận ID lẻ. Điều này cho phép renderer bỏ qua các space vô hình với một lần kiểm tra bitmask đơn -- `if (!(styleId & 1) && charId === 0) continue` -- mà không cần tra cứu định nghĩa style. Pool cũng cache các chuỗi chuyển đổi ANSI được serialize sẵn giữa bất kỳ hai style ID nào, vì vậy chuyển từ "đậm đỏ" sang "mờ xanh" là một lần tra cứu chuỗi được cache, không phải thao tác diff-and-serialize.
 
-**HyperlinkPool** interns OSC 8 hyperlink URIs. Index 0 means no hyperlink.
+**HyperlinkPool** intern các URI hyperlink OSC 8. Chỉ mục 0 có nghĩa là không có hyperlink.
 
-All three pools are shared across the front and back frames. This is a critical design decision. Because the pools are shared, interned IDs are valid across frames: the blit optimization can copy packed cell words directly from `prevScreen` to the current screen without re-interning. The diff can compare IDs as integers without string lookups. If each frame had its own pools, the blit would need to re-intern every copied cell (looking up the string by old ID, then interning it in the new pool), which would negate most of the blit's performance benefit.
+Cả ba pool đều được chia sẻ qua front và back frame. Đây là một quyết định thiết kế quan trọng. Bởi vì các pool được chia sẻ, các ID đã intern là hợp lệ qua các frame: tối ưu hóa blit có thể sao chép các word cell được đóng gói trực tiếp từ `prevScreen` sang màn hình hiện tại mà không cần re-intern. Diff có thể so sánh ID dưới dạng số nguyên mà không cần tra cứu chuỗi. Nếu mỗi frame có pool riêng, blit sẽ cần re-intern mỗi cell được sao chép (tra cứu chuỗi theo ID cũ, sau đó intern nó vào pool mới), điều này sẽ phủ nhận phần lớn lợi ích hiệu suất của blit.
 
-Pools are periodically reset (every 5 minutes) to prevent unbounded growth during long sessions. A migration pass re-interns the front frame's live cells into the fresh pools.
+Các pool được reset định kỳ (mỗi 5 phút) để ngăn tăng trưởng không giới hạn trong các phiên dài. Một lần pass migration re-intern các cell sống của front frame vào các pool mới.
 
-**CellWidth** handles double-wide characters with a 2-bit classification:
+**CellWidth** xử lý các ký tự double-wide với phân loại 2-bit:
 
-| Value | Meaning |
-|-------|---------|
-| 0 (Narrow) | Standard single-column character |
-| 1 (Wide) | CJK/emoji head cell, occupies two columns |
-| 2 (SpacerTail) | Second column of a wide character |
-| 3 (SpacerHead) | Soft-wrap continuation marker |
+| Giá trị | Ý nghĩa |
+|---------|---------|
+| 0 (Narrow) | Ký tự tiêu chuẩn một cột |
+| 1 (Wide) | Cell đầu CJK/emoji, chiếm hai cột |
+| 2 (SpacerTail) | Cột thứ hai của ký tự wide |
+| 3 (SpacerHead) | Dấu nối tiếp soft-wrap |
 
-This is stored in the low 2 bits of `word1`, making width checks on packed cells free -- no field extraction needed for the common case.
+Điều này được lưu trữ trong 2 bit thấp của `word1`, làm cho các kiểm tra chiều rộng trên cell được đóng gói là miễn phí -- không cần trích xuất trường cho trường hợp thông thường.
 
-Additional per-cell metadata lives in parallel arrays rather than the packed cells:
+Metadata per-cell bổ sung nằm trong các mảng song song thay vì các cell được đóng gói:
 
-- **`noSelect: Uint8Array`** -- per-cell flag excluding content from text selection. Used for UI chrome (borders, indicators) that should not appear in copied text
-- **`softWrap: Int32Array`** -- per-row marker indicating word-wrap continuation. When the user selects text across a soft-wrapped line, the selection logic knows not to insert a newline at the wrap point
-- **`damage: Rectangle`** -- bounding box of all written cells in the current frame. The diff only examines rows within this rectangle, skipping entirely unchanged regions
+- **`noSelect: Uint8Array`** -- flag per-cell loại trừ nội dung khỏi text selection. Được sử dụng cho UI chrome (đường viền, chỉ báo) không nên xuất hiện trong văn bản được sao chép
+- **`softWrap: Int32Array`** -- dấu per-row chỉ ra sự tiếp nối word-wrap. Khi người dùng chọn văn bản qua một dòng soft-wrapped, logic selection biết không chèn dấu xuống dòng tại điểm wrap
+- **`damage: Rectangle`** -- hộp giới hạn của tất cả các cell được ghi trong frame hiện tại. Diff chỉ kiểm tra các hàng trong hình chữ nhật này, bỏ qua các vùng không thay đổi
 
-These parallel arrays avoid widening the packed cell format (which would increase cache pressure in the diff inner loop) while providing the metadata that selection, copy, and optimization need.
+Các mảng song song này tránh mở rộng định dạng cell được đóng gói (điều này sẽ tăng áp lực cache trong vòng lặp bên trong diff) trong khi cung cấp metadata mà selection, copy và optimization cần.
 
-The `Screen` also exposes a `createScreen()` factory that takes dimensions and pool references. Creating a screen zeroes the `Int32Array` via `fill(0n)` on the `BigInt64Array` view -- a single native call that clears the entire buffer in microseconds. This is used during resize (when new frame buffers are needed) and during pool migration (when the old screen's cells are re-interned into fresh pools).
+`Screen` cũng expose một factory `createScreen()` nhận kích thước và tham chiếu pool. Tạo một screen zeroes `Int32Array` qua `fill(0n)` trên view `BigInt64Array` -- một lần gọi native duy nhất xóa toàn bộ buffer trong vài microsecond. Điều này được sử dụng trong quá trình resize (khi cần frame buffer mới) và trong quá trình pool migration (khi các cell của màn hình cũ được re-intern vào các pool mới).
 
 ---
 
-## The REPL Component
+## Component REPL
 
-The REPL (`REPL.tsx`) is approximately 5,000 lines. It is the largest single component in the codebase, and for good reason: it is the orchestrator of the entire interactive experience. Everything flows through it.
+REPL (`REPL.tsx`) có khoảng 5.000 dòng. Đây là component đơn lẻ lớn nhất trong codebase, và có lý do chính đáng: nó là trình điều phối (orchestrator) của toàn bộ trải nghiệm tương tác. Mọi thứ đều chảy qua nó.
 
-The component is organized into roughly nine sections:
+Component được tổ chức thành khoảng chín phần:
 
-1. **Imports** (~100 lines) -- pulls in bootstrap state, commands, history, hooks, components, keybindings, cost tracking, notifications, swarm/team support, voice integration
-2. **Feature-flagged imports** -- conditional loading of voice integration, proactive mode, brief tool, and coordinator agent via `feature()` guards with `require()`
-3. **State management** -- extensive `useState` calls covering messages, input mode, pending permissions, dialogs, cost thresholds, session state, tool state, and agent state
-4. **QueryGuard** -- manages active API call lifecycle, preventing concurrent requests from stepping on each other
-5. **Message handling** -- processes incoming messages from the query loop, normalizes ordering, manages streaming state
-6. **Tool permission flow** -- coordinates permission requests between tool use blocks and the PermissionRequest dialog
-7. **Session management** -- resume, switch, export conversations
-8. **Keybinding setup** -- wires the keybinding providers: `KeybindingSetup`, `GlobalKeybindingHandlers`, `CommandKeybindingHandlers`
-9. **Render tree** -- composes the final UI from all the above
+1. **Imports** (~100 dòng) -- kéo vào bootstrap state, commands, history, hook, component, keybinding, cost tracking, notification, hỗ trợ swarm/team, tích hợp voice
+2. **Feature-flagged imports** -- tải có điều kiện tích hợp voice, proactive mode, brief tool và coordinator agent qua các guard `feature()` với `require()`
+3. **Quản lý State** -- các lời gọi `useState` rộng rãi bao gồm tin nhắn, chế độ input, quyền đang chờ xử lý, dialog, ngưỡng chi phí, trạng thái phiên, trạng thái tool và trạng thái agent
+4. **QueryGuard** -- quản lý vòng đời lời gọi API đang hoạt động, ngăn các yêu cầu đồng thời can thiệp lẫn nhau
+5. **Xử lý Message** -- xử lý các tin nhắn đến từ query loop, chuẩn hóa thứ tự, quản lý trạng thái streaming
+6. **Luồng quyền Tool** -- phối hợp các yêu cầu quyền giữa các tool use block và dialog PermissionRequest
+7. **Quản lý Session** -- resume, switch, export conversation
+8. **Thiết lập Keybinding** -- kết nối các keybinding provider: `KeybindingSetup`, `GlobalKeybindingHandlers`, `CommandKeybindingHandlers`
+9. **Render tree** -- ghép UI cuối cùng từ tất cả những thứ trên
 
-Its render tree composes the full interface in fullscreen mode:
+Render tree của nó tạo ra giao diện đầy đủ trong chế độ fullscreen:
 
 ```mermaid
 graph TD
@@ -290,20 +290,20 @@ graph TD
     KS --> SL[StatusLine]
 
     MSG --> LH[LogoHeader]
-    MSG --> MR["MessageRow (per message)"]
-    MSG --> OF[OffscreenFreeze<br/>wraps non-visible content]
+    MSG --> MR["MessageRow (mỗi tin nhắn)"]
+    MSG --> OF[OffscreenFreeze<br/>bọc nội dung không hiển thị]
 
     MR --> M[Message]
     MR --> SM[StreamingMarkdown]
     MR --> TUB[ToolUseBlock]
 ```
 
-`OffscreenFreeze` is a performance optimization specific to terminal rendering. When a message scrolls above the viewport, its React element is cached and its subtree is frozen. This prevents timer-based updates (spinners, elapsed time counters) in off-screen messages from triggering terminal resets. Without this, a spinning indicator in message 3 would cause a full repaint even though the user is looking at message 47.
+`OffscreenFreeze` là một tối ưu hóa hiệu suất đặc thù cho terminal rendering. Khi một tin nhắn cuộn lên trên viewport, React element của nó được cache và subtree của nó bị đóng băng. Điều này ngăn các cập nhật dựa trên timer (spinner, bộ đếm thời gian đã trôi qua) trong các tin nhắn off-screen kích hoạt terminal reset. Nếu không có điều này, một spinner trong tin nhắn 3 sẽ gây ra full repaint ngay cả khi người dùng đang xem tin nhắn 47.
 
-The component is compiled by the React Compiler throughout. Instead of manual `useMemo` and `useCallback`, the compiler inserts per-expression memoization using slot arrays:
+Component được biên dịch bởi React Compiler xuyên suốt. Thay vì `useMemo` và `useCallback` thủ công, compiler chèn memoization per-expression sử dụng slot array:
 
 ```typescript
-const $ = _c(14);  // 14 memoization slots
+const $ = _c(14);  // 14 slot memoization
 let t0;
 if ($[0] !== dep1 || $[1] !== dep2) {
   t0 = expensiveComputation(dep1, dep2);
@@ -313,69 +313,69 @@ if ($[0] !== dep1 || $[1] !== dep2) {
 }
 ```
 
-This pattern appears in every component in the codebase. It provides finer granularity than `useMemo` (which memoizes at the hook level) -- individual expressions within a render function get their own dependency tracking and caching. For a 5,000-line component like the REPL, this eliminates hundreds of potential unnecessary recomputations per render.
+Pattern này xuất hiện trong mọi component trong codebase. Nó cung cấp độ chi tiết tốt hơn `useMemo` (memoize ở cấp hook) -- các biểu thức riêng lẻ trong một hàm render có tracking dependency và caching riêng. Đối với một component 5.000 dòng như REPL, điều này loại bỏ hàng trăm lần recomputation không cần thiết tiềm năng mỗi lần render.
 
 ---
 
-## Selection and Search Highlighting
+## Selection và Search Highlighting
 
-Text selection and search highlighting operate as screen-buffer overlays, applied after the main render but before the diff.
+Text selection và search highlighting hoạt động như các overlay screen-buffer, được áp dụng sau lần render chính nhưng trước diff.
 
-**Text selection** is alt-screen only. The Ink instance holds a `SelectionState` tracking anchor and focus points, drag mode (character/word/line), and captured rows that have scrolled off-screen. When the user clicks and drags, the selection handler updates these coordinates. During `onRender`, `applySelectionOverlay` walks the affected rows and modifies cell style IDs in-place using `StylePool.withSelectionBg()`, which returns a new style ID with inverse video added. This direct mutation of the screen buffer is why the `prevFrameContaminated` flag exists -- the front frame's buffer has been modified by the overlay, so the next frame cannot trust it for blit optimization and must do a full-damage diff.
+**Text selection** chỉ dành cho alt-screen. Ink instance giữ một `SelectionState` theo dõi anchor và focus point, chế độ drag (character/word/line), và các hàng đã được chụp cuộn ra ngoài màn hình. Khi người dùng nhấp và kéo, selection handler cập nhật các tọa độ này. Trong `onRender`, `applySelectionOverlay` duyệt các hàng bị ảnh hưởng và sửa đổi style ID cell trực tiếp bằng cách sử dụng `StylePool.withSelectionBg()`, trả về một style ID mới với inverse video được thêm vào. Mutation trực tiếp này của screen buffer là lý do tại sao flag `prevFrameContaminated` tồn tại -- buffer của front frame đã bị sửa đổi bởi overlay, vì vậy frame tiếp theo không thể tin tưởng nó để tối ưu hóa blit và phải thực hiện full-damage diff.
 
-Mouse tracking uses SGR 1003 mode, which reports clicks, drags, and motion with column/row coordinates. The `App` component implements multi-click detection: double-click selects a word, triple-click selects a line. The detection uses a 500ms timeout and 1-cell position tolerance (the mouse can move one cell between clicks without resetting the multi-click counter). Hyperlink clicks are intentionally deferred by this timeout -- double-clicking a link selects the word instead of opening the browser, matching the behavior users expect from text editors.
+Mouse tracking sử dụng chế độ SGR 1003, báo cáo click, drag và motion với tọa độ cột/hàng. Component `App` triển khai phát hiện multi-click: double-click chọn một từ, triple-click chọn một dòng. Phát hiện sử dụng timeout 500ms và dung sai vị trí 1 cell (chuột có thể di chuyển một cell giữa các click mà không reset bộ đếm multi-click). Hyperlink click được cố tình trì hoãn bởi timeout này -- double-clicking một link chọn từ thay vì mở trình duyệt, phù hợp với hành vi mà người dùng mong đợi từ trình soạn thảo văn bản.
 
-A lost-release recovery mechanism handles the case where the user starts a drag inside the terminal, moves the mouse outside the window, and releases. The terminal reports the press and the drag, but not the release (which happened outside its window). Without recovery, the selection would be stuck in drag mode permanently. The recovery works by detecting mouse motion events with no buttons pressed -- if we are in a drag state and receive a no-button motion event, we infer that the button was released outside the window and finalize the selection.
+Một cơ chế khôi phục lost-release xử lý trường hợp người dùng bắt đầu drag bên trong terminal, di chuyển chuột ra ngoài cửa sổ và thả. Terminal báo cáo lần nhấn và drag, nhưng không báo cáo lần thả (xảy ra bên ngoài cửa sổ). Nếu không có khôi phục, selection sẽ bị kẹt ở chế độ drag vĩnh viễn. Khôi phục hoạt động bằng cách phát hiện các sự kiện motion chuột không có nút nào được nhấn -- nếu chúng ta đang ở trạng thái drag và nhận sự kiện motion không có nút, chúng ta suy ra rằng nút đã được thả bên ngoài cửa sổ và hoàn thiện selection.
 
-**Search highlighting** has two mechanisms running in parallel. The scan-based path (`applySearchHighlight`) walks visible cells looking for the query string and applies SGR inverse styling. The position-based path uses pre-computed `MatchPosition[]` from `scanElementSubtree()`, stored message-relative, and applies them at known offsets with a "current match" yellow highlight using stacked ANSI codes (inverse + yellow foreground + bold + underline). The yellow foreground combined with inverse becomes a yellow background -- the terminal swaps fg/bg when inverse is active. The underline is the fallback visibility marker for themes where the yellow clashes with existing background colors.
+**Search highlighting** có hai cơ chế chạy song song. Con đường dựa trên scan (`applySearchHighlight`) duyệt các cell hiển thị tìm kiếm chuỗi truy vấn và áp dụng SGR inverse styling. Con đường dựa trên vị trí sử dụng `MatchPosition[]` được tính toán trước từ `scanElementSubtree()`, được lưu trữ theo tin nhắn tương đối, và áp dụng chúng tại các offset đã biết với highlight match "hiện tại" màu vàng sử dụng các mã ANSI xếp chồng (inverse + vàng foreground + đậm + gạch chân). Vàng foreground kết hợp với inverse trở thành nền vàng -- terminal hoán đổi fg/bg khi inverse đang hoạt động. Gạch chân là dấu hiệu hiển thị dự phòng cho các theme nơi màu vàng xung đột với màu nền hiện có.
 
-**Cursor declaration** solves a subtle problem. Terminal emulators render IME (Input Method Editor) preedit text at the physical cursor position. CJK users composing characters need the cursor to be at the text input's caret, not at the bottom of the screen where the terminal would naturally park it. The `useDeclaredCursor` hook lets a component declare where the cursor should be after each frame. The Ink class reads the declared node's position from `nodeCache`, translates it to screen coordinates, and emits cursor-move sequences after the diff. Screen readers and magnifiers also track the physical cursor, so this mechanism benefits accessibility as well as CJK input.
+**Khai báo con trỏ** giải quyết một vấn đề tinh tế. Các trình giả lập terminal render văn bản preedit IME (Input Method Editor) tại vị trí con trỏ vật lý. Người dùng CJK đang soạn ký tự cần con trỏ ở caret của text input, không ở cuối màn hình nơi terminal sẽ tự nhiên đặt nó. Hook `useDeclaredCursor` cho phép một component khai báo con trỏ nên ở đâu sau mỗi frame. Lớp Ink đọc vị trí của node được khai báo từ `nodeCache`, dịch nó thành tọa độ màn hình, và phát ra các sequence di chuyển con trỏ sau diff. Trình đọc màn hình và kính lúp cũng theo dõi con trỏ vật lý, vì vậy cơ chế này cũng có lợi cho khả năng tiếp cận (accessibility) cũng như đầu vào CJK.
 
-In main-screen mode, the declared cursor position is tracked separately from `frame.cursor` (which must stay at the content bottom for the log-update's relative-move invariants). In alt-screen mode, the problem is simpler: every frame begins with `CSI H` (cursor home), so the declared cursor is just an absolute position emitted at the end of the frame.
+Trong chế độ main-screen, vị trí con trỏ được khai báo được theo dõi riêng với `frame.cursor` (phải ở dưới cùng nội dung cho các bất biến di chuyển tương đối của log-update). Trong chế độ alt-screen, vấn đề đơn giản hơn: mỗi frame bắt đầu bằng `CSI H` (cursor home), vì vậy con trỏ được khai báo chỉ là một vị trí tuyệt đối được phát ra ở cuối frame.
 
 ---
 
 ## Streaming Markdown
 
-Rendering LLM output is the most demanding task the terminal UI faces. Tokens arrive one at a time, 10-50 per second, and each one changes the content of a message that might contain code blocks, lists, bold text, and inline code. The naive approach -- re-parse the entire message on every token -- would be catastrophic at scale.
+Rendering đầu ra LLM là nhiệm vụ đòi hỏi nhất mà terminal UI phải đối mặt. Token đến từng cái một, 10-50 mỗi giây, và mỗi cái thay đổi nội dung của một tin nhắn có thể chứa code block, list, văn bản đậm và code inline. Cách tiếp cận ngây thơ -- phân tích lại toàn bộ tin nhắn mỗi token -- sẽ thảm khốc ở quy mô lớn.
 
-Claude Code uses three optimizations:
+Claude Code sử dụng ba tối ưu hóa:
 
-**Token caching.** A module-level LRU cache (500 entries) stores `marked.lexer()` results keyed by content hash. The cache survives React unmount/remount cycles during virtual scrolling. When a user scrolls back to a previously visible message, the markdown tokens are served from cache instead of re-parsed.
+**Token caching.** Một LRU cache cấp module (500 mục) lưu trữ kết quả `marked.lexer()` được key bởi content hash. Cache tồn tại qua các chu kỳ React unmount/remount trong quá trình virtual scrolling. Khi người dùng cuộn lại một tin nhắn đã hiển thị trước đó, markdown token được phục vụ từ cache thay vì được phân tích lại.
 
-**Fast-path detection.** `hasMarkdownSyntax()` checks the first 500 characters for markdown markers via a single regex. If no syntax is found, it constructs a single-paragraph token directly, bypassing the full GFM parser. This saves approximately 3ms per render on plain-text messages -- which matters when you are rendering 60 frames per second.
+**Phát hiện fast-path.** `hasMarkdownSyntax()` kiểm tra 500 ký tự đầu tiên để tìm các dấu markdown qua một regex duy nhất. Nếu không tìm thấy cú pháp, nó xây dựng một token đoạn văn đơn trực tiếp, bỏ qua trình phân tích GFM đầy đủ. Điều này tiết kiệm khoảng 3ms mỗi lần render cho các tin nhắn plain-text -- điều quan trọng khi bạn đang render 60 frame mỗi giây.
 
-**Lazy syntax highlighting.** Code block highlighting is loaded via React `Suspense`. The `MarkdownBody` component renders immediately with `highlight={null}` as a fallback, then resolves asynchronously with the cli-highlight instance. The user sees the code immediately (unstyled), then it pops into color a frame or two later.
+**Lazy syntax highlighting.** Syntax highlighting cho code block được tải qua React `Suspense`. Component `MarkdownBody` render ngay lập tức với `highlight={null}` như một fallback, sau đó resolve không đồng bộ với instance cli-highlight. Người dùng thấy code ngay lập tức (không có style), sau đó nó xuất hiện màu sắc một hoặc hai frame sau.
 
-The streaming case adds a wrinkle. When tokens arrive from the model, the markdown content grows incrementally. Re-parsing the entire content on every token would be O(n^2) over the course of a message. The fast-path detection helps -- most streaming content is plain text paragraphs, which bypass the parser entirely -- but for messages with code blocks and lists, the LRU cache provides the real optimization. The cache key is the content hash, so when 10 tokens arrive and only the last paragraph changes, the cached parse result for the unchanged prefix is reused. The markdown renderer only re-parses the tail that changed.
+Trường hợp streaming thêm một nếp gấp. Khi token đến từ model, nội dung markdown tăng dần. Phân tích lại toàn bộ nội dung trên mỗi token sẽ là O(n^2) trong suốt quá trình của một tin nhắn. Phát hiện fast-path giúp ích -- hầu hết nội dung streaming là đoạn văn plain-text, bỏ qua trình phân tích hoàn toàn -- nhưng đối với các tin nhắn có code block và list, LRU cache cung cấp tối ưu hóa thực sự. Key cache là content hash, vì vậy khi 10 token đến và chỉ đoạn văn cuối thay đổi, kết quả phân tích đã cache cho tiền tố không thay đổi được tái sử dụng. Markdown renderer chỉ phân tích lại phần đuôi đã thay đổi.
 
-The `StreamingMarkdown` component is distinct from the static `Markdown` component. It handles the case where the content is still being generated: incomplete code fences (a ` ``` ` without a closing fence), partial bold markers, and truncated list items. The streaming variant is more forgiving in its parsing -- it does not error on unclosed syntax because the closing syntax has not arrived yet. When the message finishes streaming, the component transitions to the static `Markdown` renderer, which applies full GFM parsing with strict syntax checking.
+Component `StreamingMarkdown` khác với component `Markdown` tĩnh. Nó xử lý trường hợp nội dung vẫn đang được tạo ra: code fence chưa hoàn chỉnh (một ` ``` ` không có fence đóng), dấu đậm một phần, và list item bị cắt ngắn. Biến thể streaming tha thứ hơn trong cách phân tích của nó -- nó không báo lỗi về cú pháp chưa đóng vì cú pháp đóng chưa đến. Khi tin nhắn kết thúc streaming, component chuyển sang renderer `Markdown` tĩnh, áp dụng phân tích GFM đầy đủ với kiểm tra cú pháp nghiêm ngặt.
 
-Syntax highlighting for code blocks is the most expensive per-element operation in the rendering pipeline. A 100-line code block can take 50-100ms to highlight with cli-highlight. Loading the highlighting library itself takes 200-300ms (it bundles grammar definitions for dozens of languages). Both costs are hidden behind React `Suspense`: the code block renders immediately as plain text, the highlighting library loads asynchronously, and when it resolves, the code block re-renders with colors. The user sees code instantly and colors a moment later -- a much better experience than a 300ms blank frame while the library loads.
+Syntax highlighting cho code block là thao tác per-element tốn kém nhất trong rendering pipeline. Một code block 100 dòng có thể mất 50-100ms để highlight với cli-highlight. Tải chính thư viện highlighting mất 200-300ms (nó bunddle các định nghĩa ngữ pháp cho hàng chục ngôn ngữ). Cả hai chi phí đều được che giấu sau React `Suspense`: code block render ngay lập tức dưới dạng plain text, thư viện highlighting tải không đồng bộ, và khi nó resolve, code block re-render với màu sắc. Người dùng thấy code ngay lập tức và màu sắc một lúc sau -- trải nghiệm tốt hơn nhiều so với một frame trống 300ms trong khi thư viện tải.
 
 ---
 
-## Apply This: Rendering Streaming Output Efficiently
+## Áp Dụng Điều Này: Render Streaming Output Một Cách Hiệu Quả
 
-The terminal rendering pipeline is a case study in eliminating work. Three principles drive the design:
+Terminal rendering pipeline là một case study về loại bỏ công việc. Ba nguyên tắc thúc đẩy thiết kế:
 
-**Intern everything.** If you have a value that appears in thousands of cells -- a style, a character, a URL -- store it once and reference it by integer ID. Integer comparison is one CPU instruction. String comparison is a loop. When your inner loop runs 24,000 times per frame at 60fps, the difference between `===` on integers and `===` on strings is the difference between smooth scrolling and visible lag.
+**Intern mọi thứ.** Nếu bạn có một giá trị xuất hiện trong hàng nghìn cell -- một style, một ký tự, một URL -- hãy lưu nó một lần và tham chiếu nó bằng ID số nguyên. So sánh số nguyên là một lệnh CPU. So sánh chuỗi là một vòng lặp. Khi vòng lặp bên trong của bạn chạy 24.000 lần mỗi frame ở 60fps, sự khác biệt giữa `===` trên số nguyên và `===` trên chuỗi là sự khác biệt giữa cuộn mượt mà và độ trễ hiển thị.
 
-**Diff at the right level.** Cell-level diffing sounds expensive -- 24,000 comparisons per frame. But it is two integer comparisons per cell (the packed words), and on a steady-state frame, the diff bails out of most rows after checking the first cell. The alternative -- re-rendering the entire screen and writing it to stdout -- would produce 100KB+ of ANSI escape sequences per frame. The diff typically produces under 1KB.
+**Diff ở cấp độ phù hợp.** Cell-level diffing nghe có vẻ đắt -- 24.000 phép so sánh mỗi frame. Nhưng đó là hai phép so sánh số nguyên mỗi cell (các word được đóng gói), và trên một frame steady-state, diff thoát ra khỏi hầu hết các hàng sau khi kiểm tra cell đầu tiên. Thay thế -- re-render toàn bộ màn hình và ghi nó vào stdout -- sẽ tạo ra 100KB+ escape sequence ANSI mỗi frame. Diff thường tạo ra dưới 1KB.
 
-**Separate the hot path from React.** Scroll events arrive at mouse-input frequency (potentially hundreds per second). Routing each one through React's reconciler -- state update, reconciliation, commit, layout, render -- adds 5-10ms of latency per event. By mutating DOM nodes directly and scheduling renders via microtask, the scroll path stays under 1ms. React is involved only in the final paint, where it would run anyway.
+**Tách hot path khỏi React.** Sự kiện cuộn đến ở tần suất mouse-input (có thể hàng trăm mỗi giây). Routing mỗi sự kiện qua reconciler của React -- state update, reconciliation, commit, layout, render -- thêm 5-10ms độ trễ mỗi sự kiện. Bằng cách mutate DOM node trực tiếp và lên lịch render qua microtask, con đường cuộn ở dưới 1ms. React chỉ tham gia trong lần paint cuối cùng, nơi nó sẽ chạy dù sao.
 
-These principles apply to any streaming output system, not just terminals. If you are building a web application that renders real-time data -- a log viewer, a chat client, a monitoring dashboard -- the same tradeoffs apply. Intern repeated values. Diff against the previous frame. Keep the hot path out of your reactive framework.
+Những nguyên tắc này áp dụng cho bất kỳ hệ thống streaming output nào, không chỉ terminal. Nếu bạn đang xây dựng một ứng dụng web render dữ liệu real-time -- trình xem log, ứng dụng chat, dashboard giám sát -- các đánh đổi tương tự áp dụng. Intern các giá trị lặp lại. Diff với frame trước. Giữ hot path ra khỏi reactive framework của bạn.
 
-A fourth principle, specific to long-running sessions: **clean up periodically.** Claude Code's pools grow monotonically as new characters and styles are interned. Over a multi-hour session, the pools could accumulate thousands of entries that are no longer referenced by any live cell. The 5-minute reset cycle bounds this growth: every 5 minutes, fresh pools are created, the front frame's cells are migrated (re-interned into the new pools), and the old pools become garbage. This is a generational collection strategy, applied at the application level because the JavaScript GC has no visibility into the semantic liveness of pool entries.
+Một nguyên tắc thứ tư, đặc thù cho các phiên dài: **dọn dẹp định kỳ.** Các pool của Claude Code tăng trưởng đơn điệu khi các ký tự và style mới được intern. Qua một phiên nhiều giờ, các pool có thể tích lũy hàng nghìn mục không còn được tham chiếu bởi bất kỳ cell sống nào. Chu kỳ reset 5 phút giới hạn tăng trưởng này: mỗi 5 phút, các pool mới được tạo, các cell của front frame được migrate (re-intern vào các pool mới), và các pool cũ trở thành rác. Đây là chiến lược thu thập theo thế hệ, được áp dụng ở cấp ứng dụng vì JavaScript GC không có tầm nhìn về tính sống của ngữ nghĩa của các mục pool.
 
-The decision to use `Int32Array` over plain objects has a subtler benefit beyond GC pressure: memory locality. When the diff compares 24,000 cells, it walks a contiguous typed array. Modern CPUs prefetch sequential memory accesses, so the entire screen comparison runs within the L1/L2 cache. An object-per-cell layout would scatter cells across the heap, turning every comparison into a cache miss. The performance difference is measurable: on a 200x120 screen, the typed-array diff completes in under 0.5ms, while an equivalent object-based diff takes 3-5ms -- enough to blow the 16ms frame budget when combined with the other pipeline stages.
+Quyết định sử dụng `Int32Array` thay vì object thuần có lợi ích tinh tế hơn ngoài áp lực GC: cục bộ bộ nhớ (memory locality). Khi diff so sánh 24.000 cell, nó duyệt một typed array liên tiếp. CPU hiện đại prefetch các lần truy cập bộ nhớ tuần tự, vì vậy toàn bộ so sánh màn hình chạy trong cache L1/L2. Bố cục object-per-cell sẽ phân tán các cell qua heap, biến mỗi phép so sánh thành một cache miss. Sự khác biệt hiệu suất có thể đo được: trên màn hình 200x120, diff typed-array hoàn thành trong dưới 0,5ms, trong khi diff tương đương dựa trên object mất 3-5ms -- đủ để vượt quá ngân sách frame 16ms khi kết hợp với các giai đoạn pipeline khác.
 
-A fifth principle applies to any system that renders into a fixed-size grid: **track damage bounds.** The `damage` rectangle on each screen records the bounding box of cells that were written during rendering. The diff consults this rectangle and skips rows outside it entirely. When a streaming message occupies the bottom 20 rows of a 120-row terminal, the diff examines 20 rows, not 120. Combined with the blit optimization (which populates the damage rectangle only for re-rendered regions, not blitted ones), this means the common case -- one message streaming while the rest of the conversation is static -- touches a fraction of the screen buffer.
+Một nguyên tắc thứ năm áp dụng cho bất kỳ hệ thống nào render vào lưới kích thước cố định: **theo dõi ranh giới tổn thương.** Hình chữ nhật `damage` trên mỗi màn hình ghi lại hộp giới hạn của các cell được ghi trong quá trình rendering. Diff tham khảo hình chữ nhật này và bỏ qua hoàn toàn các hàng bên ngoài nó. Khi một tin nhắn streaming chiếm 20 hàng cuối của terminal 120 hàng, diff kiểm tra 20 hàng, không phải 120. Kết hợp với tối ưu hóa blit (điền vào hình chữ nhật tổn thương chỉ cho các vùng re-rendered, không phải các vùng blitted), điều này có nghĩa là trường hợp thông thường -- một tin nhắn streaming trong khi phần còn lại của cuộc trò chuyện là tĩnh -- chỉ chạm đến một phần nhỏ của screen buffer.
 
-The broader lesson: performance in a rendering system is not about making any single operation fast. It is about eliminating operations entirely. The blit eliminates re-rendering. The damage rectangle eliminates diffing. The pool sharing eliminates re-interning. The packed cells eliminate allocation. Each optimization removes an entire category of work, and they stack multiplicatively.
+Bài học rộng hơn: hiệu suất trong một hệ thống rendering không phải là làm cho bất kỳ thao tác đơn lẻ nào nhanh. Đó là loại bỏ các thao tác hoàn toàn. Blit loại bỏ re-rendering. Hình chữ nhật tổn thương loại bỏ diffing. Chia sẻ pool loại bỏ re-interning. Các cell được đóng gói loại bỏ cấp phát. Mỗi tối ưu hóa loại bỏ toàn bộ một loại công việc, và chúng xếp chồng nhân. 
 
-To put numbers on it: a worst-case frame (everything dirty, no blit, full-screen damage) on a 200x120 terminal takes approximately 12ms. A best-case frame (one dirty node, blit everything else, 3-row damage rectangle) takes under 1ms. The system spends most of its time in the best case. The streaming token arrival triggers one dirty text node, which dirties its ancestors up to the message container, which is typically 10-30 rows of the screen. The blit handles the other 90-110 rows. The damage rectangle constrains the diff to the dirty region. The pool lookups are integer operations. The steady-state cost of streaming one token is dominated by Yoga layout (which re-measures the dirty text node and its ancestors) and the markdown re-parse -- not by the rendering pipeline itself.
+Để đưa ra con số: một frame tệ nhất (mọi thứ dirty, không blit, full-screen damage) trên terminal 200x120 mất khoảng 12ms. Một frame tốt nhất (một node dirty, blit mọi thứ khác, hình chữ nhật tổn thương 3 hàng) mất dưới 1ms. Hệ thống dành hầu hết thời gian trong trường hợp tốt nhất. Token streaming đến kích hoạt một text node dirty, làm dirty các tổ tiên của nó đến message container, thường là 10-30 hàng của màn hình. Blit xử lý 90-110 hàng còn lại. Hình chữ nhật tổn thương giới hạn diff vào vùng dirty. Các tra cứu pool là các thao tác số nguyên. Chi phí steady-state của streaming một token bị thống trị bởi Yoga layout (re-đo text node dirty và các tổ tiên của nó) và markdown re-parse -- không phải bởi chính rendering pipeline.
 
 
 ---

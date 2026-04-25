@@ -1,67 +1,67 @@
-# Chapter 6: Tools -- From Definition to Execution
+# Chương 6: Tools — Từ Định nghĩa đến Thực thi
 
-## The Nervous System
+## Hệ thống Thần kinh
 
-Chapter 5 showed you the agent loop -- the `while(true)` that streams model responses, collects tool calls, and feeds results back. The loop is the heartbeat. But the heartbeat is meaningless without the nervous system that translates "the model wants to run `git status`" into an actual shell command, with permission checks, result budgeting, and error handling.
+Chương 5 đã trình bày vòng lặp agent — `while(true)` stream các phản hồi model, thu thập lời gọi tool, và đưa kết quả trở lại. Vòng lặp là nhịp tim. Nhưng nhịp tim vô nghĩa nếu không có hệ thống thần kinh dịch "model muốn chạy `git status`" thành một lệnh shell thực tế, với kiểm tra quyền hạn, ngân sách kết quả, và xử lý lỗi.
 
-The tool system is that nervous system. It spans 40+ tool implementations, a centralized registry with feature-flag gating, a 14-step execution pipeline, a permission resolver with seven modes, and a streaming executor that starts tools before the model finishes its response.
+Hệ thống tool là hệ thống thần kinh đó. Nó trải dài qua 40+ triển khai tool, một registry tập trung có feature-flag gating, một pipeline thực thi 14 bước, một bộ giải quyết quyền hạn với bảy chế độ, và một streaming executor bắt đầu tool trước khi model hoàn thành phản hồi.
 
-Every tool call in Claude Code -- every file read, every shell command, every grep, every sub-agent dispatch -- flows through the same pipeline. The uniformity is the point: whether the tool is a built-in Bash executor or a third-party MCP server, it gets the same validation, the same permission checks, the same result budgeting, the same error classification.
+Mọi lời gọi tool trong Claude Code — mỗi lần đọc file, mỗi lệnh shell, mỗi grep, mỗi điều phối sub-agent — đều chạy qua cùng một pipeline. Sự đồng nhất là mục đích: cho dù tool là Bash executor tích hợp hay MCP server bên thứ ba, nó nhận cùng validation, cùng kiểm tra quyền hạn, cùng ngân sách kết quả, cùng phân loại lỗi.
 
-The `Tool` interface has approximately 45 members. That sounds overwhelming, but only five matter for understanding how the system works:
+Interface `Tool` có khoảng 45 thành viên. Nghe có vẻ áp đảo, nhưng chỉ có năm thứ quan trọng để hiểu cách hệ thống hoạt động:
 
-1. **`call()`** -- execute the tool
-2. **`inputSchema`** -- validate and parse the input
-3. **`isConcurrencySafe()`** -- can this run in parallel?
-4. **`checkPermissions()`** -- is this allowed?
-5. **`validateInput()`** -- does this input make semantic sense?
+1. **`call()`** — thực thi tool
+2. **`inputSchema`** — xác thực và phân tích đầu vào
+3. **`isConcurrencySafe()`** — cái này có thể chạy song song không?
+4. **`checkPermissions()`** — cái này có được phép không?
+5. **`validateInput()`** — đầu vào này có ý nghĩa ngữ nghĩa không?
 
-Everything else -- the 12 rendering methods, the analytics hooks, the search hints -- exists to support the UI and telemetry layers. Start with the five, and the rest falls into place.
+Mọi thứ khác — 12 phương thức rendering, hook analytics, gợi ý tìm kiếm — tồn tại để hỗ trợ các tầng UI và telemetry. Bắt đầu với năm cái, và phần còn lại sẽ rõ ràng.
 
 ---
 
-## The Tool Interface
+## Interface Tool
 
-### Three Type Parameters
+### Ba Tham số Kiểu
 
-Every tool is parameterized over three types:
+Mọi tool được tham số hóa trên ba kiểu:
 
 ```typescript
 Tool<Input extends AnyObject, Output, P extends ToolProgressData>
 ```
 
-`Input` is a Zod object schema that serves double duty: it generates the JSON Schema sent to the API (so the model knows what parameters to provide), and it validates the model's response at runtime via `safeParse`. `Output` is the TypeScript type of the tool's result. `P` is the progress event type the tool emits while running -- BashTool emits stdout chunks, GrepTool emits match counts, AgentTool emits sub-agent transcripts.
+`Input` là một Zod object schema phục vụ hai nhiệm vụ: nó tạo ra JSON Schema gửi đến API (để model biết tham số nào cần cung cấp), và nó xác thực phản hồi của model tại runtime qua `safeParse`. `Output` là kiểu TypeScript của kết quả tool. `P` là kiểu progress event mà tool phát ra khi chạy — BashTool phát ra các chunk stdout, GrepTool phát ra số lượng kết quả khớp, AgentTool phát ra transcript sub-agent.
 
-### buildTool() and Fail-Closed Defaults
+### buildTool() và Các Mặc định Fail-Closed
 
-No tool definition directly constructs a `Tool` object. Every tool passes through `buildTool()`, a factory that spreads a defaults object under the tool-specific definition:
+Không có định nghĩa tool nào trực tiếp xây dựng đối tượng `Tool`. Mọi tool đều đi qua `buildTool()`, một factory trải đối tượng mặc định dưới định nghĩa cụ thể của tool:
 
 ```typescript
-// Pseudocode — illustrates the fail-closed defaults pattern
+// Pseudocode — minh họa pattern fail-closed
 const SAFE_DEFAULTS = {
   isEnabled:         () => true,
-  isParallelSafe:    () => false,   // Fail-closed: new tools run serially
-  isReadOnly:        () => false,   // Fail-closed: treated as writes
+  isParallelSafe:    () => false,   // Fail-closed: tool mới chạy tuần tự
+  isReadOnly:        () => false,   // Fail-closed: được coi là ghi
   isDestructive:     () => false,
   checkPermissions:  (input) => ({ behavior: 'allow', updatedInput: input }),
 }
 
 function buildTool(definition) {
-  return { ...SAFE_DEFAULTS, ...definition }  // Definition overrides defaults
+  return { ...SAFE_DEFAULTS, ...definition }  // Định nghĩa ghi đè mặc định
 }
 ```
 
-The defaults are deliberately fail-closed where it matters for safety. A new tool that forgets to implement `isConcurrencySafe` defaults to `false` -- it runs serially, never in parallel. A tool that forgets `isReadOnly` defaults to `false` -- the system treats it as a write operation. A tool that forgets `toAutoClassifierInput` returns an empty string -- the auto-mode security classifier skips it, which means the general permission system handles it instead of an automated bypass.
+Các mặc định là fail-closed một cách có chủ ý nơi quan trọng cho an toàn. Một tool mới quên triển khai `isConcurrencySafe` mặc định thành `false` — nó chạy tuần tự, không bao giờ song song. Một tool quên `isReadOnly` mặc định thành `false` — hệ thống coi nó là thao tác ghi. Một tool quên `toAutoClassifierInput` trả về chuỗi rỗng — bộ phân loại bảo mật auto-mode bỏ qua nó, nghĩa là hệ thống quyền hạn chung xử lý nó thay vì bypass tự động.
 
-The one default that is *not* fail-closed is `checkPermissions`, which returns `allow`. This seems backwards until you understand the layered permission model: `checkPermissions` is tool-specific logic that runs *after* the general permission system has already evaluated rules, hooks, and mode-based policies. A tool returning `allow` from `checkPermissions` is saying "I have no tool-specific objection" -- it is not granting blanket access. The grouping into sub-objects (`options`, named fields like `readFileState`) provides the structure that focused interfaces would provide, without the ceremony of declaring, implementing, and threading five separate interface types through 40+ call sites.
+Mặc định duy nhất *không* fail-closed là `checkPermissions`, trả về `allow`. Điều này có vẻ ngược lại cho đến khi bạn hiểu mô hình quyền hạn nhiều lớp: `checkPermissions` là logic cụ thể của tool chạy *sau* khi hệ thống quyền hạn chung đã đánh giá các quy tắc, hook, và chính sách dựa trên chế độ. Một tool trả về `allow` từ `checkPermissions` đang nói "Tôi không có phản đối cụ thể của tool" — nó không cấp quyền truy cập toàn bộ.
 
-### Concurrency Is Input-Dependent
+### Concurrency Phụ thuộc vào Đầu vào
 
-The signature `isConcurrencySafe(input: z.infer<Input>): boolean` takes the parsed input because the same tool can be safe for some inputs and unsafe for others. BashTool is the canonical example: `ls -la` is read-only and concurrency-safe, but `rm -rf /tmp/build` is not. The tool parses the command, classifies each subcommand against known-safe sets, and returns `true` only when every non-neutral part is a search or read operation.
+Chữ ký `isConcurrencySafe(input: z.infer<Input>): boolean` nhận đầu vào đã được phân tích vì cùng một tool có thể an toàn với một số đầu vào và không an toàn với các đầu vào khác. BashTool là ví dụ chuẩn: `ls -la` là chỉ đọc và an toàn về concurrency, nhưng `rm -rf /tmp/build` thì không. Tool phân tích lệnh, phân loại mỗi lệnh con dựa trên các tập đã biết là an toàn, và chỉ trả về `true` khi mọi phần không trung tính đều là thao tác tìm kiếm hay đọc.
 
-### The ToolResult Return Type
+### Kiểu Trả về ToolResult
 
-Every `call()` returns a `ToolResult<T>`:
+Mọi `call()` trả về một `ToolResult<T>`:
 
 ```typescript
 type ToolResult<T> = {
@@ -71,33 +71,33 @@ type ToolResult<T> = {
 }
 ```
 
-`data` is the typed output that gets serialized into the API's `tool_result` content block. `newMessages` lets a tool inject additional messages into the conversation -- AgentTool uses this to append sub-agent transcripts. `contextModifier` is a function that mutates the `ToolUseContext` for subsequent tools -- this is how `EnterPlanMode` switches the permission mode. Context modifiers are only honored for non-concurrency-safe tools; if your tool runs in parallel, its modifier is queued until the batch completes.
+`data` là đầu ra có kiểu được serialize thành khối nội dung `tool_result` của API. `newMessages` cho phép một tool inject thêm tin nhắn vào cuộc trò chuyện — AgentTool dùng điều này để gắn thêm transcript sub-agent. `contextModifier` là một hàm thay đổi `ToolUseContext` cho các tool tiếp theo — đây là cách `EnterPlanMode` chuyển chế độ quyền hạn. Context modifier chỉ được tôn trọng cho các tool không an toàn về concurrency; nếu tool của bạn chạy song song, modifier của nó được xếp hàng cho đến khi batch hoàn thành.
 
 ---
 
-## ToolUseContext: The God Object
+## ToolUseContext: God Object
 
-`ToolUseContext` is the massive context bag threaded through every tool call. It has approximately 40 fields. It is, by any reasonable definition, a god object. It exists because the alternative is worse.
+`ToolUseContext` là túi ngữ cảnh lớn được xuyên qua mọi lời gọi tool. Nó có khoảng 40 trường. Đó là, theo bất kỳ định nghĩa hợp lý nào, một god object. Nó tồn tại vì sự thay thế còn tệ hơn.
 
-A tool like BashTool needs the abort controller, the file state cache, the app state, the message history, the tool set, MCP connections, and half a dozen UI callbacks. Threading these as individual parameters would produce function signatures with 15+ arguments. The pragmatic solution is a single context object, grouped by concern:
+Một tool như BashTool cần abort controller, file state cache, app state, lịch sử tin nhắn, bộ tool, kết nối MCP, và nửa chục UI callback. Threading những thứ này như các tham số riêng lẻ sẽ tạo ra các chữ ký hàm với 15+ đối số. Giải pháp thực dụng là một đối tượng ngữ cảnh duy nhất, được nhóm theo mối quan tâm:
 
-**Configuration** (`options` sub-object): The tool set, model name, MCP connections, debug flags. Set once at query start, mostly immutable.
+**Cấu hình** (sub-object `options`): Bộ tool, tên model, kết nối MCP, cờ debug. Được đặt một lần khi bắt đầu query, hầu hết bất biến.
 
-**Execution state**: The `abortController` for cancellation, `readFileState` for the LRU file cache, `messages` for the full conversation history. These change during execution.
+**State thực thi**: `abortController` để hủy, `readFileState` cho LRU file cache, `messages` cho toàn bộ lịch sử hội thoại. Chúng thay đổi trong quá trình thực thi.
 
-**UI callbacks**: `setToolJSX`, `addNotification`, `requestPrompt`. Only wired in interactive (REPL) contexts. SDK and headless modes leave them undefined.
+**UI callback**: `setToolJSX`, `addNotification`, `requestPrompt`. Chỉ được nối dây trong các ngữ cảnh tương tác (REPL). Các chế độ SDK và headless để chúng là undefined.
 
-**Agent context**: `agentId`, `renderedSystemPrompt` (frozen parent prompt for fork sub-agents -- re-rendering could diverge due to feature flag warm-up and bust the cache).
+**Ngữ cảnh agent**: `agentId`, `renderedSystemPrompt` (prompt cha đóng băng cho fork sub-agent — re-rendering có thể phân kỳ do feature flag warm-up và phá vỡ cache).
 
-The sub-agent variant of `ToolUseContext` is particularly revealing. When `createSubagentContext()` builds a context for a child agent, it makes deliberate choices about which fields to share and which to isolate: `setAppState` becomes a no-op for async agents, `localDenialTracking` gets a fresh object, `contentReplacementState` is cloned from the parent. Each choice encodes a lesson learned from a production bug.
+Biến thể sub-agent của `ToolUseContext` đặc biệt tiết lộ. Khi `createSubagentContext()` xây dựng ngữ cảnh cho agent con, nó đưa ra các lựa chọn có chủ ý về trường nào để chia sẻ và trường nào để cô lập: `setAppState` trở thành no-op cho async agent, `localDenialTracking` nhận một đối tượng mới, `contentReplacementState` được clone từ cha. Mỗi lựa chọn mã hóa một bài học học được từ một lỗi production.
 
 ---
 
-## The Registry
+## Registry
 
-### getAllBaseTools(): The Single Source of Truth
+### getAllBaseTools(): Nguồn Sự thật Duy nhất
 
-The function `getAllBaseTools()` returns the exhaustive list of every tool that could exist in the current process. Always-present tools come first, then conditionally-included tools gated by feature flags:
+Hàm `getAllBaseTools()` trả về danh sách đầy đủ của mọi tool có thể tồn tại trong process hiện tại. Các tool luôn có mặt đến trước, sau đó là các tool được đưa vào có điều kiện được kiểm soát bởi feature flag:
 
 ```typescript
 const SleepTool = feature('PROACTIVE') || feature('KAIROS')
@@ -105,48 +105,48 @@ const SleepTool = feature('PROACTIVE') || feature('KAIROS')
   : null
 ```
 
-The `feature()` import from `bun:bundle` is resolved at bundle time. When `feature('AGENT_TRIGGERS')` is statically false, the bundler eliminates the entire `require()` call -- dead code elimination that keeps the binary small.
+Import `feature()` từ `bun:bundle` được giải quyết tại thời điểm bundle. Khi `feature('AGENT_TRIGGERS')` là false tĩnh, bundler loại bỏ toàn bộ lời gọi `require()` — dead code elimination giữ binary nhỏ gọn.
 
-### assembleToolPool(): Merging Built-in and MCP Tools
+### assembleToolPool(): Hợp nhất Tool Tích hợp và MCP
 
-The final tool set that reaches the model comes from `assembleToolPool()`:
+Bộ tool cuối cùng đến với model đến từ `assembleToolPool()`:
 
-1. Get built-in tools (with deny-rule filtering, REPL mode hiding, and `isEnabled()` checks)
-2. Filter MCP tools by deny rules
-3. Sort each partition alphabetically by name
-4. Concatenate built-ins (prefix) + MCP tools (suffix)
+1. Lấy các tool tích hợp (với lọc deny-rule, ẩn chế độ REPL, và kiểm tra `isEnabled()`)
+2. Lọc MCP tool theo deny rule
+3. Sắp xếp mỗi phân vùng theo thứ tự bảng chữ cái theo tên
+4. Nối: tool tích hợp (tiền tố) + MCP tool (hậu tố)
 
-The sort-then-concatenate approach is not aesthetic preference. The API server places a prompt-cache breakpoint after the last built-in tool. A flat sort across all tools would interleave MCP tools into the built-in list, and adding or removing an MCP tool would shift built-in tool positions, invalidating the cache.
+Cách tiếp cận sort-then-concatenate không phải là sở thích thẩm mỹ. API server đặt một điểm ngắt prompt-cache sau tool tích hợp cuối cùng. Một sort phẳng trên tất cả tool sẽ xen kẽ MCP tool vào danh sách tool tích hợp, và thêm hoặc xóa một MCP tool sẽ dịch chuyển vị trí tool tích hợp, vô hiệu hóa cache.
 
 ---
 
-## The 14-Step Execution Pipeline
+## Pipeline Thực thi 14 Bước
 
-The function `checkPermissionsAndCallTool()` is where intent becomes action. Every tool call passes through these 14 steps.
+Hàm `checkPermissionsAndCallTool()` là nơi ý định trở thành hành động. Mọi lời gọi tool đều đi qua 14 bước này.
 
 ```mermaid
 graph TD
-    S1[1. Tool Lookup] --> S2[2. Abort Check]
-    S2 --> S3[3. Zod Validation]
-    S3 -->|Fails| ERR1[Input validation error]
-    S3 -->|Passes| S4[4. Semantic Validation]
-    S4 -->|Fails| ERR2[Tool-specific error]
-    S4 -->|Passes| S5[5. Speculative Classifier Start]
-    S5 --> S6[6. Input Backfill - clone, not mutate]
-    S6 --> S7[7. PreToolUse Hooks]
-    S7 -->|Hook denies| ERR3[Hook rejection]
-    S7 -->|Hook stops| STOP[Abort execution]
-    S7 -->|Passes| S8[8. Permission Resolution]
-    S8 --> S9{9. Permission Denied?}
-    S9 -->|Yes| ERR4[Permission denied result]
-    S9 -->|No| S10[10. Tool Execution]
-    S10 --> S11[11. Result Budgeting]
-    S11 --> S12[12. PostToolUse Hooks]
-    S12 --> S13[13. New Messages]
-    S13 --> S14[14. Error Handling]
-    S14 --> DONE[Tool Result → Conversation History]
+    S1[1. Tra cứu Tool] --> S2[2. Kiểm tra Hủy]
+    S2 --> S3[3. Xác thực Zod]
+    S3 -->|Thất bại| ERR1[Lỗi xác thực đầu vào]
+    S3 -->|Qua| S4[4. Xác thực Ngữ nghĩa]
+    S4 -->|Thất bại| ERR2[Lỗi cụ thể tool]
+    S4 -->|Qua| S5[5. Bắt đầu Classifier Đầu cơ]
+    S5 --> S6[6. Backfill Đầu vào - clone, không mutate]
+    S6 --> S7[7. Hook PreToolUse]
+    S7 -->|Hook từ chối| ERR3[Từ chối hook]
+    S7 -->|Hook dừng| STOP[Hủy thực thi]
+    S7 -->|Qua| S8[8. Giải quyết Quyền hạn]
+    S8 --> S9{9. Quyền hạn Bị từ chối?}
+    S9 -->|Có| ERR4[Kết quả từ chối quyền hạn]
+    S9 -->|Không| S10[10. Thực thi Tool]
+    S10 --> S11[11. Ngân sách Kết quả]
+    S11 --> S12[12. Hook PostToolUse]
+    S12 --> S13[13. Tin nhắn Mới]
+    S13 --> S14[14. Xử lý Lỗi]
+    S14 --> DONE[Kết quả Tool → Lịch sử Hội thoại]
 
-    S10 -->|Throws| S14
+    S10 -->|Ném| S14
 
     style ERR1 fill:#f66
     style ERR2 fill:#f66
@@ -155,154 +155,154 @@ graph TD
     style STOP fill:#f66
 ```
 
-### Steps 1-4: Validation
+### Bước 1-4: Validation
 
-**Tool Lookup** falls back to `getAllBaseTools()` for alias matches, handling transcripts from older sessions where a tool was renamed. **Abort Check** prevents wasted computation on tool calls queued before Ctrl+C propagated. **Zod Validation** catches type mismatches; for deferred tools, the error appends a hint to call ToolSearch first. **Semantic Validation** goes beyond schema conformance -- FileEditTool rejects no-op edits, BashTool blocks standalone `sleep` when MonitorTool is available.
+**Tra cứu Tool** dự phòng sang `getAllBaseTools()` cho các kết quả khớp alias, xử lý transcript từ các phiên cũ hơn nơi tool được đổi tên. **Kiểm tra Hủy** ngăn tính toán lãng phí trên các lời gọi tool được xếp hàng trước khi Ctrl+C lan truyền. **Xác thực Zod** bắt sự không khớp kiểu; cho các tool bị trì hoãn, lỗi gắn thêm một gợi ý để gọi ToolSearch trước. **Xác thực Ngữ nghĩa** vượt ra ngoài tuân thủ schema — FileEditTool từ chối các chỉnh sửa no-op, BashTool chặn `sleep` độc lập khi MonitorTool có sẵn.
 
-### Steps 5-6: Preparation
+### Bước 5-6: Chuẩn bị
 
-**Speculative Classifier Start** kicks off the auto-mode security classifier in parallel for Bash commands, shaving hundreds of milliseconds off the common path. **Input Backfill** clones the parsed input and adds derived fields (expanding `~/foo.txt` to absolute paths) for hooks and permissions, preserving the original for transcript stability.
+**Bắt đầu Classifier Đầu cơ** khởi động bộ phân loại bảo mật auto-mode song song cho các lệnh Bash, cắt giảm hàng trăm mili giây khỏi common path. **Backfill Đầu vào** clone đầu vào đã phân tích và thêm các trường phái sinh (mở rộng `~/foo.txt` thành đường dẫn tuyệt đối) cho hook và quyền hạn, bảo tồn bản gốc cho sự ổn định transcript.
 
-### Steps 7-9: Permission
+### Bước 7-9: Quyền hạn
 
-**PreToolUse Hooks** are the extension mechanism -- they can make permission decisions, modify inputs, inject context, or stop execution entirely. **Permission Resolution** bridges hooks and the general permission system: if a hook already decided, that is final; otherwise `canUseTool()` triggers rule matching, tool-specific checks, mode-based defaults, and interactive prompts. **Permission Denied Handling** builds an error message and executes `PermissionDenied` hooks.
+**Hook PreToolUse** là cơ chế mở rộng — chúng có thể đưa ra quyết định quyền hạn, sửa đổi đầu vào, inject ngữ cảnh, hoặc dừng thực thi hoàn toàn. **Giải quyết Quyền hạn** bắc cầu hook và hệ thống quyền hạn chung: nếu một hook đã quyết định, đó là cuối cùng; nếu không `canUseTool()` kích hoạt khớp quy tắc, kiểm tra cụ thể tool, mặc định dựa trên chế độ, và prompt tương tác. **Xử lý Từ chối Quyền hạn** xây dựng thông báo lỗi và thực thi hook `PermissionDenied`.
 
-### Steps 10-14: Execution and Cleanup
+### Bước 10-14: Thực thi và Dọn dẹp
 
-**Tool Execution** runs the actual `call()` with the original input. **Result Budgeting** persists oversized output to `~/.claude/tool-results/{hash}.txt` and replaces it with a preview. **PostToolUse Hooks** can modify MCP output or block continuation. **New Messages** are appended (sub-agent transcripts, system reminders). **Error Handling** classifies errors for telemetry, extracts safe strings from potentially mangled names, and emits OTel events.
-
----
-
-## The Permission System
-
-### Seven Modes
-
-| Mode | Behavior |
-|------|----------|
-| `default` | Tool-specific checks; prompt user for unrecognized operations |
-| `acceptEdits` | Auto-allow file edits; prompt for other operations |
-| `plan` | Read-only -- deny all write operations |
-| `dontAsk` | Auto-deny anything that would normally prompt (background agents) |
-| `bypassPermissions` | Allow everything without prompting |
-| `auto` | Use the transcript classifier to decide (feature-flagged) |
-| `bubble` | Internal mode for sub-agents that escalate to the parent |
-
-### The Resolution Chain
-
-When a tool call reaches permission resolution:
-
-1. **Hook decision**: If a PreToolUse hook already returned `allow` or `deny`, that is final.
-2. **Rule matching**: Three rule sets -- `alwaysAllowRules`, `alwaysDenyRules`, `alwaysAskRules` -- match on tool name and optional content patterns. `Bash(git *)` matches any Bash command starting with `git`.
-3. **Tool-specific check**: The tool's `checkPermissions()` method. Most return `passthrough`.
-4. **Mode-based default**: `bypassPermissions` allows everything. `plan` denies writes. `dontAsk` denies prompts.
-5. **Interactive prompt**: In `default` and `acceptEdits` modes, unresolved decisions show a prompt.
-6. **Auto-mode classifier**: A two-stage classifier (fast model, then extended thinking for ambiguous cases).
-
-The `safetyCheck` variant has a `classifierApprovable` boolean: `.claude/` and `.git/` edits are `classifierApprovable: true` (unusual but sometimes legitimate), while Windows path bypass attempts are `classifierApprovable: false` (almost always adversarial).
-
-### Permission Rules and Matching
-
-Permission rules are stored as `PermissionRule` objects with three parts: a `source` tracing provenance (userSettings, projectSettings, localSettings, cliArg, policySettings, session, etc.), a `ruleBehavior` (allow, deny, ask), and a `ruleValue` with the tool name and optional content pattern.
-
-The `ruleContent` field enables fine-grained matching. `Bash(git *)` allows any Bash command starting with `git`. `Edit(/src/**)` allows edits only within `/src`. `Fetch(domain:example.com)` allows fetching from a specific domain. Rules without `ruleContent` match all invocations of that tool.
-
-BashTool's permission matcher parses the command via `parseForSecurity()` (a bash AST parser) and splits compound commands into subcommands. If AST parsing fails (complex syntax with heredocs or nested subshells), the matcher returns `() => true` -- fail-safe, meaning the hook always runs. The assumption is that if the command is too complex to parse, it is too complex to confidently exclude from safety checks.
-
-### Bubble Mode for Sub-Agents
-
-Sub-agents in coordinator-worker patterns cannot show permission prompts -- they have no terminal. The `bubble` mode causes permission requests to propagate up to the parent context. The coordinator agent, running in the main thread with terminal access, handles the prompt and sends the decision back down.
+**Thực thi Tool** chạy `call()` thực tế với đầu vào gốc. **Ngân sách Kết quả** lưu đầu ra quá lớn vào `~/.claude/tool-results/{hash}.txt` và thay thế bằng một preview. **Hook PostToolUse** có thể sửa đổi đầu ra MCP hoặc chặn tiếp tục. **Tin nhắn Mới** được gắn thêm (transcript sub-agent, system reminder). **Xử lý Lỗi** phân loại lỗi cho telemetry, trích xuất các chuỗi an toàn từ các tên có thể bị xáo trộn, và phát OTel event.
 
 ---
 
-## Tool Deferred Loading
+## Hệ thống Quyền hạn
 
-Tools with `shouldDefer: true` are sent to the API with `defer_loading: true` -- names and descriptions but not full parameter schemas. This reduces initial prompt size. To use a deferred tool, the model must first call `ToolSearchTool` to load its schema. The failure mode is instructive: calling a deferred tool without loading it causes Zod validation to fail (all typed parameters arrive as strings), and the system appends a targeted recovery hint.
+### Bảy Chế độ
 
-Deferred loading also improves cache hit rates: tools sent with `defer_loading: true` contribute only their name to the prompt, so adding or removing a deferred MCP tool changes the prompt by a few tokens rather than hundreds.
+| Chế độ | Hành vi |
+|--------|---------|
+| `default` | Kiểm tra cụ thể tool; hỏi người dùng cho các thao tác không được nhận dạng |
+| `acceptEdits` | Tự động cho phép chỉnh sửa file; hỏi cho các thao tác khác |
+| `plan` | Chỉ đọc — từ chối tất cả thao tác ghi |
+| `dontAsk` | Tự động từ chối bất cứ thứ gì thường sẽ hỏi (agent nền) |
+| `bypassPermissions` | Cho phép mọi thứ mà không hỏi |
+| `auto` | Dùng bộ phân loại transcript để quyết định (feature-flagged) |
+| `bubble` | Chế độ nội bộ cho sub-agent leo thang lên cha |
 
----
+### Chuỗi Giải quyết
 
-## Result Budgeting
+Khi một lời gọi tool đến giải quyết quyền hạn:
 
-### Per-Tool Size Limits
+1. **Quyết định hook**: Nếu một hook PreToolUse đã trả về `allow` hoặc `deny`, đó là cuối cùng.
+2. **Khớp quy tắc**: Ba bộ quy tắc — `alwaysAllowRules`, `alwaysDenyRules`, `alwaysAskRules` — khớp trên tên tool và các mẫu nội dung tùy chọn. `Bash(git *)` khớp bất kỳ lệnh Bash nào bắt đầu bằng `git`.
+3. **Kiểm tra cụ thể tool**: Phương thức `checkPermissions()` của tool. Hầu hết trả về `passthrough`.
+4. **Mặc định dựa trên chế độ**: `bypassPermissions` cho phép mọi thứ. `plan` từ chối ghi. `dontAsk` từ chối hỏi.
+5. **Prompt tương tác**: Trong chế độ `default` và `acceptEdits`, các quyết định chưa được giải quyết hiển thị một prompt.
+6. **Bộ phân loại auto-mode**: Một bộ phân loại hai giai đoạn (model nhanh, sau đó extended thinking cho các trường hợp mơ hồ).
 
-Each tool declares `maxResultSizeChars`:
+Biến thể `safetyCheck` có một boolean `classifierApprovable`: các chỉnh sửa `.claude/` và `.git/` là `classifierApprovable: true` (bất thường nhưng đôi khi hợp lệ), trong khi các nỗ lực bypass đường dẫn Windows là `classifierApprovable: false` (hầu như luôn là đối nghịch).
 
-| Tool | maxResultSizeChars | Rationale |
-|------|-------------------|-----------|
-| BashTool | 30,000 | Enough for most useful output |
-| FileEditTool | 100,000 | Diffs can be large but the model needs them |
-| GrepTool | 100,000 | Search results with context lines add up fast |
-| FileReadTool | Infinity | Self-bounds via its own token limits; persisting would create circular Read loops |
+### Quy tắc Quyền hạn và Khớp
 
-When a result exceeds the threshold, the full content is saved to disk and replaced with a `<persisted-output>` wrapper containing a preview and file path. The model can then use `Read` to access the full output if needed.
+Quy tắc quyền hạn được lưu dưới dạng đối tượng `PermissionRule` với ba phần: `source` truy vết xuất xứ (userSettings, projectSettings, localSettings, cliArg, policySettings, session, v.v.), `ruleBehavior` (allow, deny, ask), và `ruleValue` với tên tool và mẫu nội dung tùy chọn.
 
-### Per-Conversation Aggregate Budget
+Trường `ruleContent` cho phép khớp chi tiết. `Bash(git *)` cho phép bất kỳ lệnh Bash nào bắt đầu bằng `git`. `Edit(/src/**)` cho phép chỉnh sửa chỉ trong `/src`. `Fetch(domain:example.com)` cho phép lấy từ một domain cụ thể. Quy tắc không có `ruleContent` khớp tất cả lời gọi của tool đó.
 
-Beyond per-tool limits, `ContentReplacementState` tracks an aggregate budget across the entire conversation, preventing death by a thousand cuts -- many tools each returning 90% of their individual limit can still overwhelm the context window.
+Bộ khớp quyền hạn của BashTool phân tích lệnh qua `parseForSecurity()` (bộ phân tích cú pháp AST bash) và tách các lệnh ghép thành các lệnh con. Nếu phân tích cú pháp AST thất bại (cú pháp phức tạp với heredoc hoặc subshell lồng nhau), bộ khớp trả về `() => true` — fail-safe, nghĩa là hook luôn chạy. Giả định là nếu lệnh quá phức tạp để phân tích, nó quá phức tạp để tự tin loại trừ khỏi kiểm tra an toàn.
 
----
+### Chế độ Bubble cho Sub-Agent
 
-## Individual Tool Highlights
-
-### BashTool: The Most Complex Tool
-
-BashTool is the system's most complex tool by far. It parses compound commands, classifies subcommands as read-only or write, manages background tasks, detects image output by magic bytes, and implements a sed simulation for safe edit previews.
-
-The compound command parsing is particularly interesting. `splitCommandWithOperators()` breaks a command like `cd /tmp && mkdir build && ls build` into individual subcommands. Each is classified against known-safe command sets (`BASH_SEARCH_COMMANDS`, `BASH_READ_COMMANDS`, `BASH_LIST_COMMANDS`). A compound command is read-only only if ALL non-neutral parts are safe. The neutral set (echo, printf) is ignored -- they do not make a command read-only, but they also do not make it write-only.
-
-The sed simulation (`_simulatedSedEdit`) deserves special attention. When a user approves a sed command in the permission dialog, the system pre-computes the result by running the sed command in a sandbox and capturing the output. The pre-computed result is injected into the input as `_simulatedSedEdit`. When `call()` executes, it applies the edit directly, bypassing shell execution. This guarantees that what the user previewed is exactly what gets written -- not a re-execution that might produce different results if the file changed between preview and execution.
-
-### FileEditTool: Staleness Detection
-
-FileEditTool integrates with `readFileState`, the LRU cache of file contents and timestamps maintained across the conversation. Before applying an edit, it checks whether the file has been modified since the model last read it. If the file is stale -- modified by a background process, another tool, or the user -- the edit is rejected with a message telling the model to re-read the file first.
-
-The fuzzy matching in `findActualString()` handles the common case where the model gets whitespace slightly wrong. It normalizes whitespace and quote styles before matching, so an edit targeting `old_string` with trailing spaces still matches the file's actual content. The `replace_all` flag enables bulk replacements; without it, non-unique matches are rejected, requiring the model to provide enough context to identify a single location.
-
-### FileReadTool: The Versatile Reader
-
-FileReadTool is the only built-in tool with `maxResultSizeChars: Infinity`. If Read output were persisted to disk, the model would need to Read the persisted file, which could itself exceed the limit, creating an infinite loop. The tool instead self-bounds via token estimation and truncates at the source.
-
-The tool is remarkably versatile: it reads text files with line numbers, images (returning base64 multimodal content blocks), PDFs (via `extractPDFPages()`), Jupyter notebooks (via `readNotebook()`), and directories (falling back to `ls`). It blocks dangerous device paths (`/dev/zero`, `/dev/random`, `/dev/stdin`) and handles macOS screenshot filename quirks (U+202F narrow no-break space vs regular space in "Screen Shot" filenames).
-
-### GrepTool: Pagination via head_limit
-
-GrepTool wraps `ripGrep()` and adds a pagination mechanism via `head_limit`. The default is 250 entries -- enough for useful results but small enough to avoid context bloat. When truncation occurs, the response includes `appliedLimit: 250`, signaling the model to use `offset` on the next call to paginate. An explicit `head_limit: 0` disables the limit entirely.
-
-GrepTool automatically excludes six VCS directories (`.git`, `.svn`, `.hg`, `.bzr`, `.jj`, `.sl`). Searching inside `.git/objects` is almost never what the model wants, and accidental inclusion of binary pack files would blow through token budgets.
-
-### AgentTool and Context Modifiers
-
-AgentTool spawns sub-agents that run their own query loops. Its `call()` returns `newMessages` containing the sub-agent's transcript, and optionally a `contextModifier` that propagates state changes back to the parent. Because AgentTool is not concurrency-safe by default, multiple Agent tool calls in a single response run serially -- each sub-agent's context modifier is applied before the next sub-agent starts. In coordinator mode, the pattern inverts: the coordinator dispatches sub-agents for independent tasks, and the `isAgentSwarmsEnabled()` check unlocks parallel agent execution.
+Sub-agent trong các pattern coordinator-worker không thể hiển thị prompt quyền hạn — chúng không có terminal. Chế độ `bubble` khiến các yêu cầu quyền hạn lan truyền lên ngữ cảnh cha. Agent coordinator, chạy trong thread chính với quyền truy cập terminal, xử lý prompt và gửi quyết định xuống.
 
 ---
 
-## How Tools Interact with the Message History
+## Tải Tool Trì hoãn
 
-Tool results do not simply return data to the model. They participate in the conversation as structured messages.
+Các tool với `shouldDefer: true` được gửi đến API với `defer_loading: true` — tên và mô tả nhưng không phải schema tham số đầy đủ. Điều này giảm kích thước prompt ban đầu. Để sử dụng một tool bị trì hoãn, model phải trước tiên gọi `ToolSearchTool` để tải schema của nó. Chế độ thất bại rất mang tính chỉ dẫn: gọi một tool bị trì hoãn mà không tải nó khiến Zod validation thất bại (tất cả tham số có kiểu đến dưới dạng chuỗi), và hệ thống gắn thêm một gợi ý phục hồi có mục tiêu.
 
-The API expects tool results as `ToolResultBlockParam` objects that reference the original `tool_use` block by ID. Most tools serialize to text. FileReadTool can serialize to image content blocks (base64-encoded) for multimodal responses. BashTool detects image output by inspecting magic bytes in stdout and switches to image blocks accordingly.
-
-`ToolResult.newMessages` is how tools extend the conversation beyond the simple call-and-response pattern. **Agent transcripts**: AgentTool injects the sub-agent's message history as attachment messages. **System reminders**: Memory tools inject system messages that appear after the tool result -- visible to the model on the next turn but stripped at the `normalizeMessagesForAPI` boundary. **Attachment messages**: Hook results, additional context, and error details carry structured metadata that the model can reference in subsequent turns.
-
-The `contextModifier` function is the mechanism for tools that change the execution environment. When `EnterPlanMode` executes, it returns a modifier that sets the permission mode to `'plan'`. When `ExitWorktree` executes, it modifies the working directory. These modifiers are the only way for a tool to affect subsequent tools -- direct mutation of `ToolUseContext` is not possible because the context is spread-copied before each tool call. The serial-only restriction is enforced by the orchestration layer: if two concurrent tools both modify the working directory, which wins?
+Tải trì hoãn cũng cải thiện tỷ lệ cache hit: các tool được gửi với `defer_loading: true` chỉ đóng góp tên của chúng vào prompt, vì vậy thêm hoặc xóa một MCP tool bị trì hoãn thay đổi prompt bằng một vài token thay vì hàng trăm.
 
 ---
 
-## Apply This: Designing a Tool System
+## Ngân sách Kết quả
 
-**Fail-closed defaults.** New tools should be conservative until explicitly marked otherwise. A developer who forgets to set a flag gets the safe behavior, not the dangerous one.
+### Giới hạn Kích thước Mỗi Tool
 
-**Input-dependent safety.** `isConcurrencySafe(input)` and `isReadOnly(input)` take the parsed input because the same tool at different inputs has different safety profiles. A tool registry that marks BashTool as "always serial" is correct but wasteful.
+Mỗi tool khai báo `maxResultSizeChars`:
 
-**Layer your permissions.** Tool-specific checks, rule-based matching, mode-based defaults, interactive prompts, and automated classifiers each handle different cases. No single mechanism is sufficient.
+| Tool | maxResultSizeChars | Lý do |
+|------|-------------------|-------|
+| BashTool | 30.000 | Đủ cho hầu hết đầu ra hữu ích |
+| FileEditTool | 100.000 | Diff có thể lớn nhưng model cần chúng |
+| GrepTool | 100.000 | Kết quả tìm kiếm với dòng ngữ cảnh tích lũy nhanh |
+| FileReadTool | Vô hạn | Tự giới hạn qua giới hạn token riêng; lưu trữ sẽ tạo ra vòng lặp Read vô hạn |
 
-**Budget results, not just inputs.** Token limits on input are standard. But tool results can be arbitrarily large and they accumulate across turns. Per-tool limits prevent individual explosions. Aggregate conversation limits prevent cumulative overflow.
+Khi kết quả vượt quá ngưỡng, nội dung đầy đủ được lưu vào đĩa và được thay thế bằng wrapper `<persisted-output>` chứa một preview và đường dẫn file. Model sau đó có thể dùng `Read` để truy cập đầu ra đầy đủ nếu cần.
 
-**Make error classification telemetry-safe.** In minified builds, `error.constructor.name` is mangled. The `classifyToolError()` function extracts the most informative safe string available -- telemetry-safe messages, errno codes, stable error names -- without ever logging the raw error message to analytics.
+### Ngân sách Tổng cộng Mỗi Cuộc trò chuyện
+
+Ngoài giới hạn mỗi tool, `ContentReplacementState` theo dõi một ngân sách tổng cộng trên toàn bộ cuộc trò chuyện, ngăn chặn cái chết bởi nghìn vết cắt — nhiều tool mỗi cái trả về 90% giới hạn cá nhân của chúng vẫn có thể áp đảo cửa sổ ngữ cảnh.
 
 ---
 
-## What Comes Next
+## Điểm nổi bật Của Từng Tool
 
-This chapter traced how a single tool call flows from definition through validation, permission, execution, and result budgeting. But the model rarely requests just one tool at a time. How tools are orchestrated into concurrent batches is the subject of Chapter 7.
+### BashTool: Tool Phức tạp Nhất
+
+BashTool là tool phức tạp nhất của hệ thống cho đến nay. Nó phân tích các lệnh ghép, phân loại lệnh con là chỉ đọc hay ghi, quản lý task nền, phát hiện đầu ra hình ảnh bằng magic byte, và triển khai mô phỏng sed để xem trước chỉnh sửa an toàn.
+
+Phân tích lệnh ghép đặc biệt thú vị. `splitCommandWithOperators()` chia lệnh như `cd /tmp && mkdir build && ls build` thành các lệnh con riêng lẻ. Mỗi cái được phân loại dựa trên các tập lệnh đã biết là an toàn (`BASH_SEARCH_COMMANDS`, `BASH_READ_COMMANDS`, `BASH_LIST_COMMANDS`). Một lệnh ghép là chỉ đọc chỉ khi TẤT CẢ các phần không trung tính đều an toàn. Tập trung tính (echo, printf) bị bỏ qua — chúng không làm cho lệnh chỉ đọc, nhưng cũng không làm cho nó ghi.
+
+Mô phỏng sed (`_simulatedSedEdit`) đáng được chú ý đặc biệt. Khi người dùng phê duyệt một lệnh sed trong hộp thoại quyền hạn, hệ thống tính trước kết quả bằng cách chạy lệnh sed trong sandbox và nắm bắt đầu ra. Kết quả được tính trước được inject vào đầu vào như `_simulatedSedEdit`. Khi `call()` thực thi, nó áp dụng bản chỉnh sửa trực tiếp, bỏ qua thực thi shell. Điều này đảm bảo rằng những gì người dùng xem trước là chính xác những gì được ghi — không phải là một lần thực thi lại có thể tạo ra kết quả khác nếu file thay đổi giữa preview và thực thi.
+
+### FileEditTool: Phát hiện Staleness
+
+FileEditTool tích hợp với `readFileState`, LRU cache của nội dung file và timestamp được duy trì qua cuộc trò chuyện. Trước khi áp dụng chỉnh sửa, nó kiểm tra liệu file có bị sửa đổi kể từ khi model đọc nó lần cuối không. Nếu file bị cũ — bị sửa đổi bởi một process nền, một tool khác, hoặc người dùng — chỉnh sửa bị từ chối với một thông báo yêu cầu model đọc lại file trước.
+
+Khớp mờ trong `findActualString()` xử lý trường hợp phổ biến nơi model sai một chút về khoảng trắng. Nó chuẩn hóa khoảng trắng và kiểu trích dẫn trước khi khớp, vì vậy một chỉnh sửa nhắm vào `old_string` với khoảng trắng ở cuối vẫn khớp với nội dung thực tế của file. Cờ `replace_all` cho phép thay thế hàng loạt; không có nó, các kết quả khớp không duy nhất bị từ chối, yêu cầu model cung cấp đủ ngữ cảnh để xác định một vị trí duy nhất.
+
+### FileReadTool: Trình đọc Linh hoạt
+
+FileReadTool là tool tích hợp duy nhất với `maxResultSizeChars: Infinity`. Nếu đầu ra Read được lưu vào đĩa, model sẽ cần Read file được lưu trữ, bản thân nó có thể vượt quá giới hạn, tạo ra vòng lặp vô hạn. Tool thay vào đó tự giới hạn qua ước tính token và cắt bớt tại nguồn.
+
+Tool này đặc biệt linh hoạt: nó đọc các file văn bản với số dòng, hình ảnh (trả về các khối nội dung multimodal base64), PDF (qua `extractPDFPages()`), Jupyter notebook (qua `readNotebook()`), và thư mục (dự phòng sang `ls`). Nó chặn các đường dẫn thiết bị nguy hiểm (`/dev/zero`, `/dev/random`, `/dev/stdin`) và xử lý các quirk tên file screenshot macOS (U+202F narrow no-break space vs khoảng trắng thông thường trong tên file "Screen Shot").
+
+### GrepTool: Phân trang qua head_limit
+
+GrepTool bọc `ripGrep()` và thêm cơ chế phân trang qua `head_limit`. Mặc định là 250 mục — đủ cho kết quả hữu ích nhưng đủ nhỏ để tránh bùng nổ ngữ cảnh. Khi bị cắt bớt, phản hồi bao gồm `appliedLimit: 250`, báo hiệu model dùng `offset` trong lần gọi tiếp theo để phân trang. Một `head_limit: 0` rõ ràng tắt giới hạn hoàn toàn.
+
+GrepTool tự động loại trừ sáu thư mục VCS (`.git`, `.svn`, `.hg`, `.bzr`, `.jj`, `.sl`). Tìm kiếm bên trong `.git/objects` hầu như không bao giờ là điều model muốn, và việc vô tình đưa vào các file pack nhị phân sẽ vượt qua ngân sách token.
+
+### AgentTool và Context Modifier
+
+AgentTool sinh ra các sub-agent chạy vòng lặp query của riêng chúng. `call()` của nó trả về `newMessages` chứa transcript của sub-agent, và tùy chọn là một `contextModifier` lan truyền các thay đổi state trở lại cha. Vì AgentTool mặc định không an toàn về concurrency, nhiều lời gọi tool Agent trong một phản hồi đơn chạy tuần tự — context modifier của mỗi sub-agent được áp dụng trước khi sub-agent tiếp theo bắt đầu. Trong chế độ coordinator, pattern đảo ngược: coordinator điều phối các sub-agent cho các task độc lập, và kiểm tra `isAgentSwarmsEnabled()` mở khóa thực thi agent song song.
+
+---
+
+## Cách Tool Tương tác với Lịch sử Tin nhắn
+
+Kết quả tool không chỉ đơn giản là trả dữ liệu về model. Chúng tham gia vào cuộc trò chuyện như các tin nhắn có cấu trúc.
+
+API mong đợi kết quả tool như các đối tượng `ToolResultBlockParam` tham chiếu khối `tool_use` gốc bằng ID. Hầu hết tool serialize thành văn bản. FileReadTool có thể serialize thành các khối nội dung hình ảnh (base64-encoded) cho các phản hồi multimodal. BashTool phát hiện đầu ra hình ảnh bằng cách kiểm tra magic byte trong stdout và chuyển sang các khối hình ảnh tương ứng.
+
+`ToolResult.newMessages` là cách tool mở rộng cuộc trò chuyện vượt ra ngoài pattern gọi-và-phản hồi đơn giản. **Transcript agent**: AgentTool inject lịch sử tin nhắn của sub-agent như các attachment message. **System reminder**: Các tool memory inject các system message xuất hiện sau kết quả tool — hiển thị với model ở lượt tiếp theo nhưng bị loại bỏ ở ranh giới `normalizeMessagesForAPI`. **Attachment message**: Kết quả hook, ngữ cảnh bổ sung, và chi tiết lỗi mang metadata có cấu trúc mà model có thể tham chiếu ở các lượt tiếp theo.
+
+Hàm `contextModifier` là cơ chế cho các tool thay đổi môi trường thực thi. Khi `EnterPlanMode` thực thi, nó trả về một modifier đặt chế độ quyền hạn thành `'plan'`. Khi `ExitWorktree` thực thi, nó sửa đổi thư mục làm việc. Các modifier này là cách duy nhất để một tool ảnh hưởng đến các tool tiếp theo — mutation trực tiếp của `ToolUseContext` là không thể vì ngữ cảnh được spread-copy trước mỗi lời gọi tool. Hạn chế chỉ tuần tự được thực thi bởi tầng phối hợp: nếu hai tool đồng thời đều sửa đổi thư mục làm việc, cái nào thắng?
+
+---
+
+## Áp dụng Điều này: Thiết kế Hệ thống Tool
+
+**Mặc định fail-closed.** Các tool mới nên bảo thủ cho đến khi được đánh dấu rõ ràng khác. Một lập trình viên quên đặt một cờ nhận hành vi an toàn, không phải hành vi nguy hiểm.
+
+**An toàn phụ thuộc vào đầu vào.** `isConcurrencySafe(input)` và `isReadOnly(input)` nhận đầu vào đã phân tích vì cùng một tool với các đầu vào khác nhau có hồ sơ an toàn khác nhau. Một registry tool đánh dấu BashTool là "luôn tuần tự" là đúng nhưng lãng phí.
+
+**Phân tầng quyền hạn của bạn.** Kiểm tra cụ thể tool, khớp dựa trên quy tắc, mặc định dựa trên chế độ, prompt tương tác, và bộ phân loại tự động đều xử lý các trường hợp khác nhau. Không có cơ chế đơn lẻ nào là đủ.
+
+**Ngân sách kết quả, không chỉ đầu vào.** Giới hạn token trên đầu vào là tiêu chuẩn. Nhưng kết quả tool có thể có kích thước tùy ý và chúng tích lũy qua các lượt. Giới hạn mỗi tool ngăn chặn bùng nổ cá nhân. Giới hạn cuộc trò chuyện tổng cộng ngăn chặn tràn tích lũy.
+
+**Làm cho phân loại lỗi an toàn với telemetry.** Trong các build minified, `error.constructor.name` bị xáo trộn. Hàm `classifyToolError()` trích xuất chuỗi an toàn thông tin nhất có sẵn — các thông báo an toàn với telemetry, mã errno, tên lỗi ổn định — mà không bao giờ ghi thông báo lỗi thô vào analytics.
+
+---
+
+## Tiếp theo là Gì
+
+Chương này truy vết cách một lời gọi tool đơn lẻ chảy từ định nghĩa qua validation, quyền hạn, thực thi, và ngân sách kết quả. Nhưng model hiếm khi chỉ yêu cầu một tool tại một thời điểm. Cách các tool được phối hợp thành các batch đồng thời là chủ đề của Chương 7.

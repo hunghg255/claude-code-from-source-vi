@@ -1,115 +1,115 @@
-# Chapter 5: The Agent Loop
+# Chương 5: Vòng lặp Agent
 
-## The Beating Heart
+## Nhịp Tim
 
-Chapter 4 showed how the API layer transforms configuration into streaming HTTP requests -- how the client is built, how system prompts are assembled, how responses arrive as server-sent events. That layer handles the *mechanics* of talking to the model. But a single API call is not an agent. An agent is a loop: call the model, execute tools, feed results back, call the model again, until the work is done.
+Chương 4 đã trình bày cách tầng API biến đổi cấu hình thành các HTTP request stream — cách client được xây dựng, cách system prompt được lắp ráp, cách phản hồi đến dưới dạng server-sent event. Tầng đó xử lý *cơ chế* nói chuyện với model. Nhưng một lời gọi API đơn lẻ không phải là agent. Một agent là một vòng lặp: gọi model, thực thi tool, đưa kết quả trở lại, gọi model lại, cho đến khi công việc hoàn thành.
 
-Every system has a center of gravity. In a database, it is the storage engine. In a compiler, it is the intermediate representation. In Claude Code, it is `query.ts` -- a single 1,730-line file containing the async generator that runs every interaction, from the first keystroke in the REPL to the last tool call of a headless `--print` invocation.
+Mọi hệ thống đều có một trung tâm trọng lực. Trong cơ sở dữ liệu, đó là storage engine. Trong compiler, đó là biểu diễn trung gian. Trong Claude Code, đó là `query.ts` — một file đơn 1.730 dòng chứa async generator chạy mọi tương tác, từ lần nhấn phím đầu tiên trong REPL đến lời gọi tool cuối cùng của một lần gọi headless `--print`.
 
-This is not an exaggeration. There is exactly one code path that talks to the model, executes tools, manages context, recovers from errors, and decides when to stop. That code path is the `query()` function. The REPL calls it. The SDK calls it. Sub-agents call it. The headless runner calls it. If you are using Claude Code, you are inside `query()`.
+Đây không phải là cường điệu. Chỉ có đúng một code path nói chuyện với model, thực thi tool, quản lý ngữ cảnh, phục hồi lỗi, và quyết định khi nào dừng. Code path đó là hàm `query()`. REPL gọi nó. SDK gọi nó. Sub-agent gọi nó. Headless runner gọi nó. Nếu bạn đang dùng Claude Code, bạn đang ở bên trong `query()`.
 
-The file is dense, but it is not complex in the way that tangled inheritance hierarchies are complex. It is complex in the way that a submarine is complex: a single hull with many redundant systems, each one added because the ocean found a way in. Every `if` branch has a story. Every withheld error message represents a real bug where an SDK consumer disconnected mid-recovery. Every circuit breaker threshold was tuned against real sessions that burned thousands of API calls in infinite loops.
+File này dày đặc, nhưng nó không phức tạp theo cách mà các hệ thống phân cấp kế thừa rối rắm là phức tạp. Nó phức tạp theo cách mà một tàu ngầm phức tạp: một thân tàu duy nhất với nhiều hệ thống dự phòng, mỗi cái được thêm vào vì đại dương đã tìm ra đường vào. Mỗi nhánh `if` đều có một câu chuyện. Mỗi thông báo lỗi bị giữ lại đại diện cho một lỗi thực tế nơi một consumer SDK ngắt kết nối giữa chừng phục hồi. Mỗi ngưỡng circuit breaker đã được tinh chỉnh dựa trên các phiên thực tế đã đốt hàng nghìn lời gọi API trong vòng lặp vô hạn.
 
-This chapter traces the entire loop, start to finish. By the end, you will understand not just what happens, but why each mechanism exists and what breaks without it.
+Chương này truy vết toàn bộ vòng lặp, từ đầu đến cuối. Cuối cùng, bạn sẽ hiểu không chỉ những gì xảy ra, mà còn tại sao mỗi cơ chế tồn tại và điều gì phá vỡ nếu không có nó.
 
 ---
 
-## Why an Async Generator
+## Tại sao là Async Generator
 
-The first architectural question: why is the agent loop a generator and not a callback-based event emitter?
+Câu hỏi kiến trúc đầu tiên: tại sao vòng lặp agent là một generator và không phải là một event emitter dựa trên callback?
 
 ```typescript
-// Simplified — shows the concept, not the exact types
+// Đơn giản hóa — cho thấy khái niệm, không phải kiểu chính xác
 async function* agentLoop(params: LoopParams): AsyncGenerator<Message | Event, TerminalReason>
 ```
 
-The actual signature yields several message and event types and returns a discriminated union encoding why the loop stopped.
+Chữ ký thực tế yield một số kiểu tin nhắn và sự kiện và trả về một discriminated union mã hóa lý do vòng lặp dừng.
 
-Three reasons, in order of importance.
+Ba lý do, theo thứ tự quan trọng.
 
-**Backpressure.** An event emitter fires whether the consumer is ready or not. A generator yields only when the consumer calls `.next()`. When the REPL's React renderer is busy painting the previous frame, the generator naturally pauses. When an SDK consumer is processing a tool result, the generator waits. No buffer overflow, no dropped messages, no "fast producer / slow consumer" problem.
+**Backpressure.** Một event emitter kích hoạt cho dù consumer có sẵn sàng hay không. Một generator chỉ yield khi consumer gọi `.next()`. Khi React renderer của REPL đang bận vẽ frame trước, generator tự nhiên tạm dừng. Khi một consumer SDK đang xử lý kết quả tool, generator chờ. Không có buffer overflow, không có tin nhắn bị mất, không có vấn đề "producer nhanh / consumer chậm".
 
-**Return value semantics.** The generator's return type is `Terminal` -- a discriminated union encoding exactly why the loop stopped. Was it a normal completion? A user abort? A token budget exhaustion? A stop hook intervention? A max-turns limit? An unrecoverable model error? There are 10 distinct terminal states. Callers do not need to subscribe to an "end" event and hope the payload contains the reason. They get it as a typed return value from `for await...of` or `yield*`.
+**Ngữ nghĩa giá trị trả về.** Kiểu trả về của generator là `Terminal` — một discriminated union mã hóa chính xác lý do vòng lặp dừng. Đó là hoàn thành bình thường? Người dùng hủy? Cạn kiệt token budget? Can thiệp stop hook? Giới hạn max-turns? Lỗi model không thể phục hồi? Có 10 trạng thái terminal riêng biệt. Caller không cần subscribe vào sự kiện "end" và hy vọng payload chứa lý do. Họ nhận nó như một giá trị trả về có kiểu từ `for await...of` hay `yield*`.
 
-**Composability via `yield*`.** The outer `query()` function delegates to `queryLoop()` with `yield*`, which transparently forwards every yielded value and the final return. Sub-generators like `handleStopHooks()` use the same pattern. This creates a clean chain of responsibility without callbacks, without promises wrapping promises, without event forwarding boilerplate.
+**Khả năng kết hợp qua `yield*`.** Hàm `query()` bên ngoài ủy quyền cho `queryLoop()` với `yield*`, minh bạch chuyển tiếp mọi giá trị được yield và kết quả trả về cuối cùng. Các sub-generator như `handleStopHooks()` dùng cùng pattern. Điều này tạo ra một chuỗi trách nhiệm sạch sẽ không cần callback, không cần promise bọc promise, không cần boilerplate chuyển tiếp sự kiện.
 
-The choice has a cost -- async generators in JavaScript cannot be "rewound" or forked. But the agent loop does not need either. It is a strictly forward-moving state machine.
+Lựa chọn này có một chi phí — async generator trong JavaScript không thể được "tua lại" hay fork. Nhưng vòng lặp agent không cần cái nào. Nó là một state machine di chuyển nghiêm ngặt về phía trước.
 
-One more subtlety: the `function*` syntax makes the function *lazy*. The body does not execute until the first `.next()` call. This means `query()` returns instantly -- all the heavy initialization (config snapshot, memory prefetch, budget tracker) happens only when the consumer starts pulling values. In the REPL, this means the React rendering pipeline is already set up before the first line of the loop runs.
+Một chi tiết tinh tế nữa: cú pháp `function*` làm cho hàm *lười*. Body không thực thi cho đến lần gọi `.next()` đầu tiên. Điều này có nghĩa là `query()` trả về ngay lập tức — tất cả quá trình khởi tạo nặng (snapshot cấu hình, prefetch memory, budget tracker) chỉ xảy ra khi consumer bắt đầu kéo giá trị. Trong REPL, điều này có nghĩa là rendering pipeline React đã được thiết lập trước khi dòng đầu tiên của vòng lặp chạy.
 
 ---
 
-## What Callers Provide
+## Những gì Caller Cung cấp
 
-Before tracing the loop, it helps to know what goes in:
+Trước khi truy vết vòng lặp, cần biết những gì đưa vào:
 
 ```typescript
-// Simplified — illustrates the key fields
+// Đơn giản hóa — minh họa các trường chính
 type LoopParams = {
   messages: Message[]
   prompt: SystemPrompt
   permissionCheck: CanUseToolFn
   context: ToolUseContext
-  source: QuerySource         // 'repl', 'sdk', 'agent:xyz', 'compact', etc.
+  source: QuerySource         // 'repl', 'sdk', 'agent:xyz', 'compact', v.v.
   maxTurns?: number
-  budget?: { total: number }  // API-level task budget
-  deps?: LoopDeps             // Injected for testing
+  budget?: { total: number }  // Task budget cấp API
+  deps?: LoopDeps             // Được inject để kiểm thử
 }
 ```
 
-The notable fields:
+Các trường đáng chú ý:
 
-- **`querySource`**: A string discriminant like `'repl_main_thread'`, `'sdk'`, `'agent:xyz'`, `'compact'`, or `'session_memory'`. Many conditionals branch on this. The compact agent uses `querySource: 'compact'` so the blocking limit guard does not deadlock (the compact agent needs to run to *reduce* the token count).
+- **`querySource`**: Một chuỗi discriminant như `'repl_main_thread'`, `'sdk'`, `'agent:xyz'`, `'compact'`, hay `'session_memory'`. Nhiều điều kiện rẽ nhánh trên trường này. Agent compact dùng `querySource: 'compact'` để guard giới hạn blocking không gây deadlock (agent compact cần chạy để *giảm* số lượng token).
 
-- **`taskBudget`**: The API-level task budget (`output_config.task_budget`). Distinct from the `+500k` auto-continue token budget feature. `total` is the budget for the whole agentic turn; `remaining` is computed per iteration from cumulative API usage and adjusted across compaction boundaries.
+- **`taskBudget`**: Task budget cấp API (`output_config.task_budget`). Khác với tính năng token budget auto-continue `+500k`. `total` là ngân sách cho toàn bộ lượt agentic; `remaining` được tính mỗi lần lặp từ sử dụng API tích lũy và điều chỉnh qua các ranh giới compaction.
 
-- **`deps`**: Optional dependency injection. Defaults to `productionDeps()`. This is the seam where tests swap in fake model calls, fake compaction, and deterministic UUIDs.
+- **`deps`**: Dependency injection tùy chọn. Mặc định là `productionDeps()`. Đây là điểm nối nơi kiểm thử hoán đổi các lời gọi model giả, compaction giả, và UUID xác định.
 
-- **`canUseTool`**: A function that returns whether a given tool is allowed. This is the permission layer -- it checks trust settings, hook decisions, and the current permission mode.
-
----
-
-## The Two-Layer Entry Point
-
-The public API is a thin wrapper around the real loop:
-
-The outer function wraps the inner loop, tracking which queued commands were consumed during the turn. After the inner loop completes, consumed commands are marked as `'completed'`. If the loop throws or the generator is closed via `.return()`, the completion notifications never fire -- a failed turn should not mark commands as successfully processed. Commands queued during a turn (via `/` slash commands or task notifications) are marked `'started'` inside the loop and `'completed'` in the wrapper. If the loop throws or the generator is closed via `.return()`, the completion notifications never fire. This is intentional -- a failed turn should not mark commands as successfully processed.
+- **`canUseTool`**: Một hàm trả về liệu một tool nhất định có được phép không. Đây là tầng quyền hạn — nó kiểm tra cài đặt tin cậy, quyết định hook, và chế độ quyền hạn hiện tại.
 
 ---
 
-## The State Object
+## Điểm Vào Hai Tầng
 
-The loop carries its state in a single typed object:
+API công khai là một wrapper mỏng xung quanh vòng lặp thực:
+
+Hàm bên ngoài bọc vòng lặp bên trong, theo dõi các lệnh xếp hàng nào được tiêu thụ trong lượt. Sau khi vòng lặp bên trong hoàn thành, các lệnh đã tiêu thụ được đánh dấu là `'completed'`. Nếu vòng lặp ném hoặc generator bị đóng qua `.return()`, các thông báo hoàn thành không bao giờ kích hoạt — một lượt thất bại không nên đánh dấu các lệnh là đã được xử lý thành công. Các lệnh được xếp hàng trong một lượt (qua lệnh slash `/` hay thông báo task) được đánh dấu `'started'` bên trong vòng lặp và `'completed'` trong wrapper. Nếu vòng lặp ném hoặc generator bị đóng qua `.return()`, các thông báo hoàn thành không bao giờ kích hoạt. Đây là có chủ ý — một lượt thất bại không nên đánh dấu các lệnh là đã được xử lý thành công.
+
+---
+
+## Đối tượng State
+
+Vòng lặp mang state của nó trong một đối tượng có kiểu duy nhất:
 
 ```typescript
-// Simplified — illustrates the key fields
+// Đơn giản hóa — minh họa các trường chính
 type LoopState = {
   messages: Message[]
   context: ToolUseContext
   turnCount: number
   transition: Continue | undefined
-  // ... plus recovery counters, compaction tracking, pending summaries, etc.
+  // ... cộng với bộ đếm phục hồi, theo dõi compaction, summary đang chờ, v.v.
 }
 ```
 
-Ten fields. Each one earns its place:
+Mười trường. Mỗi trường xứng đáng có mặt:
 
-| Field | Why It Exists |
-|-------|---------------|
-| `messages` | The conversation history, grown each iteration |
-| `toolUseContext` | Mutable context: tools, abort controller, agent state, options |
-| `autoCompactTracking` | Tracks compaction state: turn counter, turn ID, consecutive failures, compacted flag |
-| `maxOutputTokensRecoveryCount` | How many multi-turn recovery attempts for output token limits (max 3) |
-| `hasAttemptedReactiveCompact` | One-shot guard against infinite reactive compaction loops |
-| `maxOutputTokensOverride` | Set to 64K during escalation, cleared after |
-| `pendingToolUseSummary` | A promise from the previous iteration's Haiku summary, resolved during current streaming |
-| `stopHookActive` | Prevents re-running stop hooks after a blocking retry |
-| `turnCount` | Monotonic counter, checked against `maxTurns` |
-| `transition` | Why the previous iteration continued -- `undefined` on first iteration |
+| Trường | Tại sao Tồn tại |
+|--------|-----------------|
+| `messages` | Lịch sử hội thoại, tăng mỗi lần lặp |
+| `toolUseContext` | Ngữ cảnh có thể thay đổi: tool, abort controller, state agent, tùy chọn |
+| `autoCompactTracking` | Theo dõi state compaction: bộ đếm lượt, ID lượt, số lần thất bại liên tiếp, cờ compacted |
+| `maxOutputTokensRecoveryCount` | Số lần thử phục hồi đa lượt cho giới hạn output token (tối đa 3) |
+| `hasAttemptedReactiveCompact` | Guard một lần để chống vòng lặp reactive compaction vô hạn |
+| `maxOutputTokensOverride` | Được đặt thành 64K trong quá trình leo thang, xóa sau đó |
+| `pendingToolUseSummary` | Một promise từ summary Haiku của lần lặp trước, được giải quyết trong quá trình stream hiện tại |
+| `stopHookActive` | Ngăn chạy lại stop hook sau lần thử lại blocking |
+| `turnCount` | Bộ đếm đơn điệu, được kiểm tra đối chiếu với `maxTurns` |
+| `transition` | Lý do lần lặp trước tiếp tục — `undefined` ở lần lặp đầu tiên |
 
-### Immutable Transitions in a Mutable Loop
+### Transition Bất biến trong Vòng lặp Có thể Thay đổi
 
-Here is the pattern that appears at every `continue` statement in the loop:
+Đây là pattern xuất hiện ở mọi câu lệnh `continue` trong vòng lặp:
 
 ```typescript
 const next: State = {
@@ -127,135 +127,136 @@ const next: State = {
 state = next
 ```
 
-Every continue site constructs a complete new `State` object. Not `state.messages = newMessages`. Not `state.turnCount++`. A full reconstruction. The benefit is that every transition is self-documenting. You can read any `continue` site and see exactly which fields change and which are preserved. The `transition` field on the new state records *why* the loop is continuing -- tests assert on this to verify that the correct recovery path fired.
+Mọi điểm tiếp tục đều xây dựng một đối tượng `State` mới hoàn chỉnh. Không phải `state.messages = newMessages`. Không phải `state.turnCount++`. Tái xây dựng đầy đủ. Lợi ích là mọi transition đều tự mô tả. Bạn có thể đọc bất kỳ điểm `continue` nào và thấy chính xác trường nào thay đổi và trường nào được giữ nguyên. Trường `transition` trên state mới ghi lại *lý do* vòng lặp tiếp tục — các kiểm thử assert trên trường này để xác minh rằng đường phục hồi đúng đã kích hoạt.
 
 ---
 
-## The Loop Body
+## Thân Vòng lặp
 
-Here is the full execution flow of a single iteration, compressed to its skeleton:
+Đây là luồng thực thi đầy đủ của một lần lặp duy nhất, nén thành skeleton của nó:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> ContextPipeline: Destructure state,\nstart prefetches
+    [*] --> ContextPipeline: Destructure state,\nbắt đầu prefetch
 
-    ContextPipeline --> ModelStreaming: Messages ready
+    ContextPipeline --> ModelStreaming: Message sẵn sàng
     note right of ContextPipeline
-        Tool result budgets
+        Ngân sách kết quả tool
         → Snip compact
         → Microcompact
         → Context collapse
         → Auto-compact
-        → Blocking limit guard
+        → Guard giới hạn blocking
     end note
 
-    ModelStreaming --> PostStream: Stream complete
-    ModelStreaming --> ErrorHandling: Exception thrown
+    ModelStreaming --> PostStream: Stream hoàn thành
+    ModelStreaming --> ErrorHandling: Ngoại lệ được ném
+
     note right of ModelStreaming
-        Configure streaming executor
-        Select model (may change)
-        Backfill observable inputs
-        Withhold recoverable errors
-        Feed tools to streaming executor
-        Drain completed results
+        Cấu hình streaming executor
+        Chọn model (có thể thay đổi)
+        Backfill observable input
+        Giữ lại lỗi có thể phục hồi
+        Cấp tool cho streaming executor
+        Xả kết quả đã hoàn thành
     end note
 
-    ErrorHandling --> Terminal_Error: Unrecoverable
-    ErrorHandling --> ContextPipeline: Fallback model retry
+    ErrorHandling --> Terminal_Error: Không thể phục hồi
+    ErrorHandling --> ContextPipeline: Thử lại model dự phòng
 
-    PostStream --> DoneCheck: No tool use
-    PostStream --> ToolExecution: Has tool use
+    PostStream --> DoneCheck: Không có tool use
+    PostStream --> ToolExecution: Có tool use
 
-    DoneCheck --> Terminal_Complete: All checks pass
-    DoneCheck --> ContextPipeline: Recovery needed\n(413, max_output,\nstop hook blocking)
+    DoneCheck --> Terminal_Complete: Tất cả kiểm tra qua
+    DoneCheck --> ContextPipeline: Cần phục hồi\n(413, max_output,\nstop hook blocking)
 
-    ToolExecution --> Terminal_Abort: User abort / hook stop
-    ToolExecution --> ContextPipeline: Reconstruct state,\ncontinue loop
+    ToolExecution --> Terminal_Abort: Người dùng hủy / hook dừng
+    ToolExecution --> ContextPipeline: Tái xây dựng state,\ntiếp tục vòng lặp
     note right of ToolExecution
-        Execute tools (streaming or batch)
-        Generate summary for next iteration
-        Inject attachments, memory, skills
-        Drain command queue
-        Refresh tools (MCP)
-        Check max turns
+        Thực thi tool (stream hoặc batch)
+        Tạo summary cho lần lặp tiếp
+        Inject attachment, memory, skill
+        Xả hàng đợi lệnh
+        Làm mới tool (MCP)
+        Kiểm tra max turns
     end note
 ```
 
-That is the entire loop. Every feature in Claude Code -- from memory to sub-agents to error recovery -- feeds into or consumes from this single iteration structure.
+Đó là toàn bộ vòng lặp. Mọi tính năng trong Claude Code — từ memory đến sub-agent đến phục hồi lỗi — đều đưa vào hoặc lấy ra từ cấu trúc lần lặp đơn này.
 
 ---
 
-## Context Management: Four Compression Layers
+## Quản lý Ngữ cảnh: Bốn Tầng Nén
 
-Before each API call, the message history passes through up to four context management stages. They run in a specific order, and that order matters.
+Trước mỗi lời gọi API, lịch sử tin nhắn đi qua tối đa bốn giai đoạn quản lý ngữ cảnh. Chúng chạy theo một thứ tự cụ thể, và thứ tự đó quan trọng.
 
 ```mermaid
 graph TD
-    A[Raw messages] --> B[Tool Result Budget]
+    A[Tin nhắn thô] --> B[Ngân sách Kết quả Tool]
     B --> C[Snip Compact]
     C --> D[Microcompact]
     D --> E[Context Collapse]
     E --> F[Auto-Compact]
-    F --> G[Messages for API call]
+    F --> G[Tin nhắn cho lời gọi API]
 
-    B -.- B1[Enforce per-message size limits]
-    C -.- C1[Physically remove old messages]
-    D -.- D1[Remove tool results by tool_use_id]
-    E -.- E1[Replace spans with summaries]
-    F -.- F1[Full conversation summarization]
+    B -.- B1[Thực thi giới hạn kích thước mỗi tin nhắn]
+    C -.- C1[Vật lý loại bỏ tin nhắn cũ]
+    D -.- D1[Loại bỏ kết quả tool theo tool_use_id]
+    E -.- E1[Thay thế span bằng summary]
+    F -.- F1[Tóm tắt toàn bộ hội thoại]
 ```
 
-### Layer 0: Tool Result Budget
+### Tầng 0: Ngân sách Kết quả Tool
 
-Before any compression, `applyToolResultBudget()` enforces per-message size limits on tool results. Tools without a finite `maxResultSizeChars` are exempted.
+Trước bất kỳ nén nào, `applyToolResultBudget()` thực thi giới hạn kích thước mỗi tin nhắn trên kết quả tool. Các tool không có `maxResultSizeChars` hữu hạn được miễn trừ.
 
-### Layer 1: Snip Compact
+### Tầng 1: Snip Compact
 
-The lightest operation. Snip physically removes old messages from the array, yielding a boundary message to signal the removal to the UI. It reports how many tokens were freed, and that number is plumbed into auto-compact's threshold check.
+Thao tác nhẹ nhất. Snip vật lý loại bỏ các tin nhắn cũ khỏi mảng, yield một tin nhắn ranh giới để báo hiệu việc loại bỏ cho UI. Nó báo cáo số lượng token được giải phóng, và con số đó được đưa vào kiểm tra ngưỡng của auto-compact.
 
-### Layer 2: Microcompact
+### Tầng 2: Microcompact
 
-Microcompact removes tool results that are no longer needed, identified by `tool_use_id`. For cached microcompact (which edits the API cache), the boundary message is deferred until after the API response. The reason: client-side token estimates are unreliable. The actual `cache_deleted_input_tokens` from the API response tells you what was really freed.
+Microcompact loại bỏ các kết quả tool không còn cần thiết, được xác định bằng `tool_use_id`. Đối với microcompact được cache (chỉnh sửa API cache), tin nhắn ranh giới được trì hoãn cho đến sau phản hồi API. Lý do: ước tính token phía client không đáng tin cậy. `cache_deleted_input_tokens` thực tế từ phản hồi API cho bạn biết những gì thực sự được giải phóng.
 
-### Layer 3: Context Collapse
+### Tầng 3: Context Collapse
 
-Context collapse replaces spans of conversation with summaries. It runs before auto-compact, and the ordering is deliberate: if collapse reduces the context below the auto-compact threshold, auto-compact becomes a no-op. This preserves granular context instead of replacing everything with a single monolithic summary.
+Context collapse thay thế các span hội thoại bằng summary. Nó chạy trước auto-compact, và thứ tự này có chủ ý: nếu collapse giảm ngữ cảnh xuống dưới ngưỡng auto-compact, auto-compact trở thành no-op. Điều này bảo tồn ngữ cảnh chi tiết thay vì thay thế mọi thứ bằng một summary nguyên khối duy nhất.
 
-### Layer 4: Auto-Compact
+### Tầng 4: Auto-Compact
 
-The heaviest operation: it forks an entire Claude conversation to summarize the history. The implementation has a circuit breaker -- after 3 consecutive failures, it stops trying. This prevents the nightmare scenario observed in production: sessions stuck over the context limit burning 250K API calls per day in an infinite compact-fail-retry loop.
+Thao tác nặng nhất: nó fork toàn bộ cuộc trò chuyện Claude để tóm tắt lịch sử. Triển khai có một circuit breaker — sau 3 lần thất bại liên tiếp, nó ngừng thử. Điều này ngăn chặn tình huống ác mộng quan sát được trong production: các phiên bị kẹt trên giới hạn ngữ cảnh đốt 250K lời gọi API mỗi ngày trong vòng lặp compact-fail-retry vô hạn.
 
-### Auto-Compact Thresholds
+### Ngưỡng Auto-Compact
 
-The thresholds are derived from the model's context window:
+Các ngưỡng được rút ra từ cửa sổ ngữ cảnh của model:
 
 ```
 effectiveContextWindow = contextWindow - min(modelMaxOutput, 20000)
 
-Thresholds (relative to effectiveContextWindow):
-  Auto-compact fires:      effectiveWindow - 13,000
-  Blocking limit (hard):   effectiveWindow - 3,000
+Ngưỡng (tương đối với effectiveContextWindow):
+  Auto-compact kích hoạt:      effectiveWindow - 13.000
+  Giới hạn blocking (cứng):   effectiveWindow - 3.000
 ```
 
-| Constant | Value | Purpose |
-|----------|-------|---------|
-| `AUTOCOMPACT_BUFFER_TOKENS` | 13,000 | Headroom below effective window for auto-compact trigger |
-| `MANUAL_COMPACT_BUFFER_TOKENS` | 3,000 | Reserves space so `/compact` still works |
-| `MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES` | 3 | Circuit breaker threshold |
+| Hằng số | Giá trị | Mục đích |
+|---------|---------|---------|
+| `AUTOCOMPACT_BUFFER_TOKENS` | 13.000 | Khoảng đệm dưới cửa sổ hiệu quả cho trigger auto-compact |
+| `MANUAL_COMPACT_BUFFER_TOKENS` | 3.000 | Dự trữ không gian để `/compact` vẫn hoạt động |
+| `MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES` | 3 | Ngưỡng circuit breaker |
 
-The 13,000-token buffer means auto-compact fires well before the hard limit. The gap between the auto-compact threshold and the blocking limit is where reactive compact operates -- if the proactive auto-compact fails or is disabled, reactive compact catches the 413 error and compacts on demand.
+Bộ đệm 13.000 token có nghĩa là auto-compact kích hoạt rõ rệt trước giới hạn cứng. Khoảng cách giữa ngưỡng auto-compact và giới hạn blocking là nơi reactive compact hoạt động — nếu auto-compact chủ động thất bại hay bị tắt, reactive compact bắt lỗi 413 và compact theo yêu cầu.
 
-### Token Counting
+### Đếm Token
 
-The canonical function `tokenCountWithEstimation` combines authoritative API-reported token counts (from the most recent response) with a rough estimate for messages added after that response. The approximation is conservative -- it errs toward higher counts, which means auto-compact fires slightly early rather than slightly late.
+Hàm chuẩn `tokenCountWithEstimation` kết hợp số lượng token được API báo cáo có thẩm quyền (từ phản hồi gần đây nhất) với ước tính thô cho các tin nhắn được thêm sau phản hồi đó. Xấp xỉ là bảo thủ — nó sai về phía số lượng cao hơn, có nghĩa là auto-compact kích hoạt hơi sớm thay vì hơi muộn.
 
 ---
 
 ## Model Streaming
 
-### The callModel() Loop
+### Vòng lặp callModel()
 
-The API call happens inside a `while(attemptWithFallback)` loop that enables model fallback:
+Lời gọi API xảy ra bên trong vòng lặp `while(attemptWithFallback)` cho phép model fallback:
 
 ```typescript
 let attemptWithFallback = true
@@ -263,7 +264,7 @@ while (attemptWithFallback) {
   attemptWithFallback = false
   try {
     for await (const message of deps.callModel({ messages, systemPrompt, tools, signal })) {
-      // Process each streamed message
+      // Xử lý mỗi tin nhắn được stream
     }
   } catch (innerError) {
     if (innerError instanceof FallbackTriggeredError && fallbackModel) {
@@ -276,11 +277,11 @@ while (attemptWithFallback) {
 }
 ```
 
-When enabled, a `StreamingToolExecutor` starts executing tools as soon as their `tool_use` blocks arrive during streaming -- not after the full response completes. How tools are orchestrated into concurrent batches is the subject of Chapter 7.
+Khi được bật, một `StreamingToolExecutor` bắt đầu thực thi tool ngay khi các khối `tool_use` của chúng đến trong quá trình stream — không phải sau khi phản hồi đầy đủ hoàn thành. Cách các tool được phối hợp thành các batch đồng thời là chủ đề của Chương 7.
 
-### The Withholding Pattern
+### Pattern Giữ lại
 
-This is one of the most important patterns in the file. Recoverable errors are suppressed from the yield stream:
+Đây là một trong những pattern quan trọng nhất trong file. Các lỗi có thể phục hồi bị ẩn khỏi yield stream:
 
 ```typescript
 let withheld = false
@@ -290,190 +291,190 @@ if (isWithheldMaxOutputTokens(message)) withheld = true
 if (!withheld) yield yieldMessage
 ```
 
-Why withhold? Because SDK consumers -- Cowork, the desktop app -- terminate the session on any message with an `error` field. If you yield a prompt-too-long error and then successfully recover via reactive compaction, the consumer has already disconnected. The recovery loop keeps running, but nobody is listening. So the error is withheld, pushed to `assistantMessages` so downstream recovery checks can find it. If all recovery paths fail, the withheld message is finally surfaced.
+Tại sao giữ lại? Vì các consumer SDK — Cowork, ứng dụng desktop — kết thúc phiên trên bất kỳ tin nhắn nào có trường `error`. Nếu bạn yield một lỗi prompt-too-long rồi thành công phục hồi qua reactive compaction, consumer đã ngắt kết nối rồi. Vòng lặp phục hồi tiếp tục chạy, nhưng không ai đang lắng nghe. Vì vậy lỗi bị giữ lại, đẩy vào `assistantMessages` để các kiểm tra phục hồi downstream có thể tìm thấy nó. Nếu tất cả các đường phục hồi thất bại, tin nhắn bị giữ lại cuối cùng được hiển thị.
 
 ### Model Fallback
 
-When a `FallbackTriggeredError` is caught (high demand on the primary model), the loop switches models and retries. But thinking signatures are model-bound -- replaying a protected-thinking block from one model to a different fallback model causes a 400 error. The code strips signature blocks before retry. All orphaned assistant messages from the failed attempt are tombstoned so the UI removes them.
+Khi `FallbackTriggeredError` bị bắt (nhu cầu cao trên model chính), vòng lặp chuyển model và thử lại. Nhưng thinking signature gắn với model — phát lại một khối protected-thinking từ một model sang model dự phòng khác gây ra lỗi 400. Code loại bỏ các khối signature trước khi thử lại. Tất cả các tin nhắn assistant mồ côi từ lần thử thất bại được đặt tombstone để UI loại bỏ chúng.
 
 ---
 
-## Error Recovery: The Escalation Ladder
+## Phục hồi Lỗi: Thang Leo thang
 
-Error recovery in query.ts is not a single strategy. It is a ladder of increasingly aggressive interventions, each triggered when the previous one fails.
+Phục hồi lỗi trong query.ts không phải là một chiến lược đơn lẻ. Đó là một thang của các can thiệp ngày càng quyết liệt hơn, mỗi cái được kích hoạt khi cái trước thất bại.
 
 ```mermaid
 graph TD
-    E[Error detected] --> W[Withhold from stream]
+    E[Phát hiện lỗi] --> W[Giữ lại khỏi stream]
 
-    W --> P{Prompt too long?}
-    W --> M{Max output tokens?}
-    W --> I{Media size error?}
+    W --> P{Prompt quá dài?}
+    W --> M{Max output token?}
+    W --> I{Lỗi kích thước media?}
 
-    P -->|Yes| C1[1. Context collapse drain]
-    C1 -->|Still 413| C2[2. Reactive compact]
-    C2 -->|Fails| S1[Surface error, exit]
+    P -->|Có| C1[1. Xả context collapse]
+    C1 -->|Vẫn 413| C2[2. Reactive compact]
+    C2 -->|Thất bại| S1[Hiển thị lỗi, thoát]
 
-    M -->|Yes| M1[1. 8K → 64K escalation]
-    M1 -->|Still hit| M2[2. Multi-turn recovery x3]
-    M2 -->|Exhausted| S2[Surface error, exit]
+    M -->|Có| M1[1. Leo thang 8K → 64K]
+    M1 -->|Vẫn đạt| M2[2. Phục hồi đa lượt x3]
+    M2 -->|Cạn kiệt| S2[Hiển thị lỗi, thoát]
 
-    I -->|Yes| I1[1. Reactive compact]
-    I1 -->|Fails| S3[Surface error, exit]
+    I -->|Có| I1[1. Reactive compact]
+    I1 -->|Thất bại| S3[Hiển thị lỗi, thoát]
 
     style S1 fill:#f66
     style S2 fill:#f66
     style S3 fill:#f66
 ```
 
-### The Death Spiral Guard
+### Guard Vòng Xoáy Tử thần
 
-The most dangerous failure mode is an infinite loop. The code has multiple guards:
+Chế độ thất bại nguy hiểm nhất là vòng lặp vô hạn. Code có nhiều guard:
 
-1. **`hasAttemptedReactiveCompact`**: One-shot flag. Reactive compact fires once per error type.
-2. **`MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3`**: Hard cap on multi-turn recovery attempts.
-3. **Circuit breaker on auto-compact**: After 3 consecutive failures, auto-compact stops trying entirely.
-4. **No stop hooks on error responses**: The code explicitly returns before reaching stop hooks when the last message is an API error. The comment explains: "error -> hook blocking -> retry -> error -> ... (the hook injects more tokens each cycle)."
-5. **Preserved `hasAttemptedReactiveCompact` across stop hook retries**: When a stop hook returns blocking errors and forces a retry, the reactive compact guard is preserved. The comment documents the bug: "Resetting to false here caused an infinite loop burning thousands of API calls."
+1. **`hasAttemptedReactiveCompact`**: Cờ một lần. Reactive compact kích hoạt một lần mỗi loại lỗi.
+2. **`MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3`**: Giới hạn cứng trên số lần thử phục hồi đa lượt.
+3. **Circuit breaker trên auto-compact**: Sau 3 lần thất bại liên tiếp, auto-compact ngừng thử hoàn toàn.
+4. **Không có stop hook trên phản hồi lỗi**: Code trả về rõ ràng trước khi đến stop hook khi tin nhắn cuối cùng là lỗi API. Chú thích giải thích: "lỗi -> hook blocking -> thử lại -> lỗi -> ... (hook inject thêm token mỗi chu kỳ)."
+5. **`hasAttemptedReactiveCompact` được bảo tồn qua các lần thử lại stop hook**: Khi một stop hook trả về lỗi blocking và buộc thử lại, guard reactive compact được bảo tồn. Chú thích ghi lại bug: "Đặt lại thành false ở đây gây ra vòng lặp vô hạn đốt hàng nghìn lời gọi API."
 
-Each of these guards was added because someone hit the failure mode in production.
-
----
-
-## Worked Example: "Fix the Bug in auth.ts"
-
-To make the loop concrete, let us trace a real interaction through three iterations.
-
-**The user types:** `Fix the null pointer bug in src/auth/validate.ts`
-
-**Iteration 1: The model reads the file.**
-
-The loop enters. Context management runs (no compression needed -- the conversation is short). The model streams a response: "Let me look at the file." It emits a single `tool_use` block: `Read({ file_path: "src/auth/validate.ts" })`. The streaming executor sees a concurrency-safe tool and starts it immediately. By the time the model finishes its response text, the file contents are already in memory.
-
-Post-stream processing: the model used a tool, so we enter the tool-use path. The Read result (file contents with line numbers) is pushed to `toolResults`. A Haiku summary promise is kicked off in the background. State is reconstructed with the new messages, `transition: { reason: 'next_turn' }`, and the loop continues.
-
-**Iteration 2: The model edits the file.**
-
-Context management runs again (still under the threshold). The model streams: "I see the bug on line 42 -- `userId` can be null." It emits `Edit({ file_path: "src/auth/validate.ts", old_string: "const user = getUser(userId)", new_string: "if (!userId) return { error: 'unauthorized' }\nconst user = getUser(userId)" })`.
-
-Edit is not concurrency-safe, so the streaming executor queues it until the response completes. Then the 14-step execution pipeline fires: Zod validation passes, input backfill expands the path, the PreToolUse hook checks permissions (the user approves), and the edit is applied. The pending Haiku summary from iteration 1 resolves during streaming -- its result is yielded as a `ToolUseSummaryMessage`. State is reconstructed, loop continues.
-
-**Iteration 3: The model declares completion.**
-
-The model streams: "I've fixed the null pointer bug by adding a guard clause." No `tool_use` blocks. We enter the "done" path. Prompt-too-long recovery? Not needed. Max output tokens? No. Stop hooks run -- no blocking errors. Token budget check passes. The loop returns `{ reason: 'completed' }`.
-
-Total: three API calls, two tool executions, one user permission prompt. The loop handled streaming tool execution, Haiku summarization overlapping with the API call, and the full permission pipeline -- all through the same `while(true)` structure.
+Mỗi guard này được thêm vào vì ai đó đã gặp chế độ thất bại trong production.
 
 ---
 
-## Token Budgets
+## Ví dụ Cụ thể: "Sửa bug trong auth.ts"
 
-Users can request a token budget for a turn (e.g., `+500k`). The budget system decides whether to continue or stop after the model completes a response.
+Để làm cho vòng lặp cụ thể, hãy truy vết một tương tác thực qua ba lần lặp.
 
-`checkTokenBudget` makes a binary continue/stop decision with three rules:
+**Người dùng gõ:** `Sửa bug null pointer trong src/auth/validate.ts`
 
-1. **Subagents always stop.** Budget is a top-level concept only.
-2. **Completion threshold at 90%.** If `turnTokens < budget * 0.9`, continue.
-3. **Diminishing returns detection.** After 3+ continuations, if both the current and previous delta are below 500 tokens, stop early. The model is producing less and less output per continuation.
+**Lần lặp 1: Model đọc file.**
 
-When the decision is "continue," a nudge message is injected telling the model how much budget remains.
+Vòng lặp vào. Quản lý ngữ cảnh chạy (không cần nén — hội thoại ngắn). Model stream một phản hồi: "Hãy để tôi xem file." Nó phát ra một khối `tool_use` đơn: `Read({ file_path: "src/auth/validate.ts" })`. Streaming executor thấy một tool an toàn về concurrency và bắt đầu ngay lập tức. Đến khi model hoàn thành văn bản phản hồi, nội dung file đã ở trong bộ nhớ.
 
----
+Xử lý sau stream: model đã dùng một tool, vì vậy chúng ta vào đường tool-use. Kết quả Read (nội dung file với số dòng) được đẩy vào `toolResults`. Một promise summary Haiku được khởi động ở nền. State được tái xây dựng với các tin nhắn mới, `transition: { reason: 'next_turn' }`, và vòng lặp tiếp tục.
 
-## Stop Hooks: Forcing the Model to Keep Working
+**Lần lặp 2: Model chỉnh sửa file.**
 
-Stop hooks run when the model finishes without requesting any tool use -- it thinks it is done. The hooks evaluate whether it actually *is* done.
+Quản lý ngữ cảnh chạy lại (vẫn dưới ngưỡng). Model stream: "Tôi thấy bug trên dòng 42 — `userId` có thể là null." Nó phát ra `Edit({ file_path: "src/auth/validate.ts", old_string: "const user = getUser(userId)", new_string: "if (!userId) return { error: 'unauthorized' }\nconst user = getUser(userId)" })`.
 
-The pipeline runs template job classification, fires background tasks (prompt suggestion, memory extraction), and then executes stop hooks proper. When a stop hook returns blocking errors -- "you said you were done, but the linter found 3 errors" -- the errors are appended to the message history and the loop continues with `stopHookActive: true`. This flag prevents re-running the same hooks on the retry.
+Edit không an toàn về concurrency, vì vậy streaming executor xếp hàng nó cho đến khi phản hồi hoàn thành. Sau đó pipeline thực thi 14 bước kích hoạt: xác thực Zod qua, backfill đầu vào mở rộng đường dẫn, hook PreToolUse kiểm tra quyền hạn (người dùng phê duyệt), và bản chỉnh sửa được áp dụng. Summary Haiku đang chờ từ lần lặp 1 giải quyết trong quá trình stream — kết quả của nó được yield như một `ToolUseSummaryMessage`. State được tái xây dựng, vòng lặp tiếp tục.
 
-When a stop hook signals `preventContinuation`, the loop exits immediately with `{ reason: 'stop_hook_prevented' }`.
+**Lần lặp 3: Model tuyên bố hoàn thành.**
 
----
+Model stream: "Tôi đã sửa bug null pointer bằng cách thêm một mệnh đề guard." Không có khối `tool_use`. Chúng ta vào đường "done". Phục hồi prompt-too-long? Không cần. Max output token? Không. Stop hook chạy — không có lỗi blocking. Kiểm tra token budget qua. Vòng lặp trả về `{ reason: 'completed' }`.
 
-## State Transitions: The Complete Catalog
-
-Every exit from the loop is one of two types: a `Terminal` (the loop returns) or a `Continue` (the loop iterates).
-
-### Terminal States (10 reasons)
-
-| Reason | Trigger |
-|--------|---------|
-| `blocking_limit` | Token count at hard limit, auto-compact OFF |
-| `image_error` | ImageSizeError, ImageResizeError, or unrecoverable media error |
-| `model_error` | Unrecoverable API/model exception |
-| `aborted_streaming` | User abort during model streaming |
-| `prompt_too_long` | Withheld 413 after all recovery exhausted |
-| `completed` | Normal completion (no tool use, or budget exhausted, or API error) |
-| `stop_hook_prevented` | Stop hook explicitly blocked continuation |
-| `aborted_tools` | User abort during tool execution |
-| `hook_stopped` | PreToolUse hook stopped continuation |
-| `max_turns` | Hit the `maxTurns` limit |
-
-### Continue States (7 reasons)
-
-| Reason | Trigger |
-|--------|---------|
-| `collapse_drain_retry` | Context collapse drained staged collapses on 413 |
-| `reactive_compact_retry` | Reactive compact succeeded after 413 or media error |
-| `max_output_tokens_escalate` | 8K cap hit, escalating to 64K |
-| `max_output_tokens_recovery` | 64K still hit, multi-turn recovery (up to 3 attempts) |
-| `stop_hook_blocking` | Stop hook returned blocking errors, must retry |
-| `token_budget_continuation` | Token budget not exhausted, nudge message injected |
-| `next_turn` | Normal tool-use continuation |
+Tổng cộng: ba lời gọi API, hai thực thi tool, một prompt quyền hạn người dùng. Vòng lặp xử lý thực thi tool stream, tóm tắt Haiku chồng lấp với lời gọi API, và toàn bộ pipeline quyền hạn — tất cả qua cùng một cấu trúc `while(true)`.
 
 ---
 
-## Orphaned Tool Results: The Protocol Safety Net
+## Token Budget
 
-The API protocol requires that every `tool_use` block is followed by a `tool_result`. The function `yieldMissingToolResultBlocks` creates error `tool_result` messages for every `tool_use` block that the model emitted but that never got a corresponding result. Without this safety net, a crash during streaming would leave orphaned `tool_use` blocks that would cause a protocol error on the next API call.
+Người dùng có thể yêu cầu token budget cho một lượt (ví dụ `+500k`). Hệ thống budget quyết định có nên tiếp tục hay dừng sau khi model hoàn thành phản hồi.
 
-It fires in three places: the outer error handler (model crash), the fallback handler (model switch mid-stream), and the abort handler (user interruption). Each path has a different error message, but the mechanism is identical.
+`checkTokenBudget` đưa ra quyết định nhị phân tiếp tục/dừng với ba quy tắc:
 
----
+1. **Subagent luôn dừng.** Budget là khái niệm cấp cao nhất.
+2. **Ngưỡng hoàn thành ở 90%.** Nếu `turnTokens < budget * 0.9`, tiếp tục.
+3. **Phát hiện lợi nhuận giảm dần.** Sau 3+ lần tiếp tục, nếu cả delta hiện tại và trước đó đều dưới 500 token, dừng sớm. Model đang tạo ra ngày càng ít đầu ra hơn mỗi lần tiếp tục.
 
-## Abort Handling: Two Paths
-
-Aborts can happen at two points: during streaming and during tool execution. Each has distinct behavior.
-
-**Abort during streaming**: The streaming executor (if active) drains remaining results, generating synthetic `tool_results` for queued tools. Without the executor, `yieldMissingToolResultBlocks` fills the gap. The `signal.reason` check distinguishes between a hard abort (Ctrl+C) and a submit-interrupt (user typed a new message) -- submit-interrupts skip the interruption message because the queued user message already provides context.
-
-**Abort during tool execution**: Similar logic, with a `toolUse: true` parameter on the interruption message signaling to the UI that tools were in progress.
+Khi quyết định là "tiếp tục", một tin nhắn nudge được inject cho model biết còn bao nhiêu budget.
 
 ---
 
-## The Thinking Rules
+## Stop Hook: Buộc Model Tiếp tục Làm việc
 
-Claude's thinking/redacted_thinking blocks have three inviolable rules:
+Stop hook chạy khi model hoàn thành mà không yêu cầu bất kỳ tool use nào — nó nghĩ nó đã xong. Các hook đánh giá liệu nó có thực sự *xong* không.
 
-1. A message containing a thinking block must be part of a query whose `max_thinking_length > 0`
-2. A thinking block may not be the last block in a message
-3. Thinking blocks must be preserved for the duration of an assistant trajectory
+Pipeline chạy phân loại template job, kích hoạt các task nền (gợi ý prompt, trích xuất memory), và sau đó thực thi stop hook đúng nghĩa. Khi một stop hook trả về lỗi blocking — "bạn nói bạn đã xong, nhưng linter tìm thấy 3 lỗi" — các lỗi được gắn thêm vào lịch sử tin nhắn và vòng lặp tiếp tục với `stopHookActive: true`. Cờ này ngăn chạy lại các hook giống nhau trong lần thử lại.
 
-Violating any of these produces opaque API errors. The code handles them in several places: the fallback handler strips signature blocks (which are model-bound), the compaction pipeline preserves the protected tail, and the microcompact layer never touches thinking blocks.
+Khi một stop hook báo hiệu `preventContinuation`, vòng lặp thoát ngay lập tức với `{ reason: 'stop_hook_prevented' }`.
+
+---
+
+## State Transition: Danh mục Đầy đủ
+
+Mọi lần thoát khỏi vòng lặp đều là một trong hai loại: một `Terminal` (vòng lặp trả về) hoặc một `Continue` (vòng lặp lặp lại).
+
+### Trạng thái Terminal (10 lý do)
+
+| Lý do | Trigger |
+|-------|---------|
+| `blocking_limit` | Số token ở giới hạn cứng, auto-compact TẮT |
+| `image_error` | ImageSizeError, ImageResizeError, hoặc lỗi media không thể phục hồi |
+| `model_error` | Ngoại lệ API/model không thể phục hồi |
+| `aborted_streaming` | Người dùng hủy trong quá trình stream model |
+| `prompt_too_long` | 413 bị giữ lại sau khi tất cả phục hồi cạn kiệt |
+| `completed` | Hoàn thành bình thường (không có tool use, hoặc budget cạn, hoặc lỗi API) |
+| `stop_hook_prevented` | Stop hook rõ ràng chặn tiếp tục |
+| `aborted_tools` | Người dùng hủy trong quá trình thực thi tool |
+| `hook_stopped` | Hook PreToolUse dừng tiếp tục |
+| `max_turns` | Đạt giới hạn `maxTurns` |
+
+### Trạng thái Continue (7 lý do)
+
+| Lý do | Trigger |
+|-------|---------|
+| `collapse_drain_retry` | Context collapse đã xả các collapse được staged trên 413 |
+| `reactive_compact_retry` | Reactive compact thành công sau 413 hoặc lỗi media |
+| `max_output_tokens_escalate` | Đạt giới hạn 8K, leo thang lên 64K |
+| `max_output_tokens_recovery` | 64K vẫn bị đạt, phục hồi đa lượt (tối đa 3 lần) |
+| `stop_hook_blocking` | Stop hook trả về lỗi blocking, phải thử lại |
+| `token_budget_continuation` | Token budget chưa cạn, tin nhắn nudge được inject |
+| `next_turn` | Tiếp tục tool-use bình thường |
+
+---
+
+## Kết quả Tool Mồ côi: Lưới An toàn Giao thức
+
+Giao thức API yêu cầu mỗi khối `tool_use` phải được theo sau bởi một `tool_result`. Hàm `yieldMissingToolResultBlocks` tạo các tin nhắn `tool_result` lỗi cho mọi khối `tool_use` mà model đã phát nhưng không bao giờ nhận được kết quả tương ứng. Không có lưới an toàn này, một sự cố trong quá trình stream sẽ để lại các khối `tool_use` mồ côi gây ra lỗi giao thức trong lần gọi API tiếp theo.
+
+Nó kích hoạt ở ba nơi: handler lỗi bên ngoài (model crash), handler dự phòng (chuyển model giữa stream), và handler hủy (người dùng ngắt). Mỗi đường có một thông báo lỗi khác nhau, nhưng cơ chế là giống nhau.
+
+---
+
+## Xử lý Hủy: Hai Đường
+
+Hủy có thể xảy ra ở hai điểm: trong quá trình stream và trong quá trình thực thi tool. Mỗi có hành vi riêng biệt.
+
+**Hủy trong quá trình stream**: Streaming executor (nếu hoạt động) xả các kết quả còn lại, tạo ra `tool_result` tổng hợp cho các tool đã xếp hàng. Không có executor, `yieldMissingToolResultBlocks` lấp đầy khoảng trống. Kiểm tra `signal.reason` phân biệt giữa hủy cứng (Ctrl+C) và submit-interrupt (người dùng gõ một tin nhắn mới) — submit-interrupt bỏ qua tin nhắn ngắt vì tin nhắn người dùng đã xếp hàng đã cung cấp ngữ cảnh.
+
+**Hủy trong quá trình thực thi tool**: Logic tương tự, với tham số `toolUse: true` trên tin nhắn ngắt báo hiệu cho UI rằng các tool đang trong tiến trình.
+
+---
+
+## Quy tắc Thinking
+
+Các khối thinking/redacted_thinking của Claude có ba quy tắc bất khả xâm phạm:
+
+1. Một tin nhắn chứa khối thinking phải là một phần của query có `max_thinking_length > 0`
+2. Một khối thinking không thể là khối cuối cùng trong tin nhắn
+3. Các khối thinking phải được bảo tồn trong suốt quỹ đạo assistant
+
+Vi phạm bất kỳ quy tắc nào trong số này tạo ra các lỗi API mờ ám. Code xử lý chúng ở một số nơi: handler dự phòng loại bỏ các khối signature (gắn với model), pipeline compaction bảo tồn phần đuôi được bảo vệ, và tầng microcompact không bao giờ chạm vào các khối thinking.
 
 ---
 
 ## Dependency Injection
 
-The `QueryDeps` type is intentionally narrow -- four dependencies, not forty:
+Kiểu `QueryDeps` cố tình hẹp — bốn dependency, không phải bốn mươi:
 
-Four injected dependencies: the model caller, the compactor, the microcompactor, and a UUID generator. Tests pass `deps` into the loop params to inject fakes directly. Using `typeof fn` for the type definitions keeps the signatures in sync automatically. Alongside the mutable `State` and the injectable `QueryDeps`, an immutable `QueryConfig` is snapshotted once at `query()` entry -- feature flags, session state, and environment variables captured once and never re-read. The three-way separation (mutable state, immutable config, injectable deps) makes the loop testable and makes the eventual refactor to a pure `step(state, event, config)` reducer straightforward.
+Bốn dependency được inject: caller model, bộ compact, bộ microcompact, và UUID generator. Các kiểm thử truyền `deps` vào tham số vòng lặp để inject fake trực tiếp. Dùng `typeof fn` cho các định nghĩa kiểu giữ cho các chữ ký đồng bộ tự động. Bên cạnh `State` có thể thay đổi và `QueryDeps` có thể inject, một `QueryConfig` bất biến được chụp ảnh một lần tại điểm vào `query()` — feature flag, state phiên, và biến môi trường được nắm bắt một lần và không bao giờ đọc lại. Sự phân tách ba chiều (state có thể thay đổi, config bất biến, dep có thể inject) làm cho vòng lặp có thể kiểm thử và làm cho việc tái cấu trúc cuối cùng thành một reducer `step(state, event, config)` thuần túy trở nên đơn giản.
 
 ---
 
-## Apply This: Building Your Own Agent Loop
+## Áp dụng Điều này: Xây dựng Vòng lặp Agent của Bạn
 
-**Use a generator, not callbacks.** The backpressure is free. The return value semantics are free. The composability via `yield*` is free. Agent loops are strictly forward-moving -- you never need to rewind or fork.
+**Dùng generator, không phải callback.** Backpressure là miễn phí. Ngữ nghĩa giá trị trả về là miễn phí. Khả năng kết hợp qua `yield*` là miễn phí. Vòng lặp agent di chuyển nghiêm ngặt về phía trước — bạn không bao giờ cần tua lại hay fork.
 
-**Make state transitions explicit.** Reconstruct the full state object at every `continue` site. The verbosity is the feature -- it prevents partial-update bugs and makes each transition self-documenting.
+**Làm cho state transition rõ ràng.** Tái xây dựng đối tượng state đầy đủ tại mọi điểm `continue`. Sự dài dòng là tính năng — nó ngăn các lỗi cập nhật một phần và làm cho mỗi transition tự mô tả.
 
-**Withhold recoverable errors.** If your consumers disconnect on errors, do not yield errors until you know recovery has failed. Push them to an internal buffer, attempt recovery, and surface only on exhaustion.
+**Giữ lại các lỗi có thể phục hồi.** Nếu consumer của bạn ngắt kết nối khi có lỗi, đừng yield lỗi cho đến khi bạn biết phục hồi đã thất bại. Đẩy chúng vào buffer nội bộ, thử phục hồi, và hiển thị chỉ khi cạn kiệt.
 
-**Layer your context management.** Light operations first (removal), heavy operations last (summarization). This preserves granular context when possible and falls back to monolithic summaries only when necessary.
+**Phân tầng quản lý ngữ cảnh của bạn.** Các thao tác nhẹ trước (loại bỏ), các thao tác nặng sau (tóm tắt). Điều này bảo tồn ngữ cảnh chi tiết khi có thể và chỉ dự phòng sang summary nguyên khối khi cần thiết.
 
-**Add circuit breakers for every retry.** Every recovery mechanism in `query.ts` has an explicit limit: 3 auto-compact failures, 3 max-output recovery attempts, 1 reactive compact attempt. Without these limits, the first production session that triggers a retry-on-failure loop will burn your API budget overnight.
+**Thêm circuit breaker cho mọi lần thử lại.** Mỗi cơ chế phục hồi trong `query.ts` có một giới hạn rõ ràng: 3 lần thất bại auto-compact, 3 lần thử phục hồi max-output, 1 lần thử reactive compact. Không có các giới hạn này, phiên production đầu tiên kích hoạt vòng lặp retry-on-failure sẽ đốt ngân sách API của bạn qua đêm.
 
-The minimal agent loop skeleton, if you are starting from scratch:
+Skeleton vòng lặp agent tối thiểu, nếu bạn bắt đầu từ đầu:
 
 ```
 async function* agentLoop(params) {
@@ -492,14 +493,14 @@ async function* agentLoop(params) {
 }
 ```
 
-Every feature in Claude Code's loop is an elaboration of one of these steps. The four compression layers elaborate step 3 (compress). The withholding pattern elaborates the model call. The escalation ladder elaborates error recovery. Stop hooks elaborate the "no tool use" exit. Start with this skeleton. Add each elaboration only when you hit the problem it solves.
+Mọi tính năng trong vòng lặp của Claude Code đều là sự mở rộng của một trong các bước này. Bốn tầng nén mở rộng bước 3 (nén). Pattern giữ lại mở rộng lời gọi model. Thang leo thang mở rộng phục hồi lỗi. Stop hook mở rộng lối thoát "không có tool use". Bắt đầu với skeleton này. Chỉ thêm mỗi sự mở rộng khi bạn gặp vấn đề mà nó giải quyết.
 
 ---
 
-## Summary
+## Tóm tắt
 
-The agent loop is 1,730 lines of a single `while(true)` that does everything. It streams model responses, executes tools concurrently, compresses context through four layers, recovers from five categories of errors, tracks token budgets with diminishing returns detection, runs stop hooks that can force the model back to work, manages prefetch pipelines for memory and skills, and produces a typed discriminated union of exactly why it stopped.
+Vòng lặp agent là 1.730 dòng của một `while(true)` đơn lẻ làm tất cả mọi thứ. Nó stream các phản hồi model, thực thi tool đồng thời, nén ngữ cảnh qua bốn tầng, phục hồi từ năm danh mục lỗi, theo dõi token budget với phát hiện lợi nhuận giảm dần, chạy stop hook có thể buộc model trở lại làm việc, quản lý pipeline prefetch cho memory và skill, và tạo ra một discriminated union có kiểu về chính xác lý do nó dừng.
 
-It is the most important file in the system because it is the only file that touches every other subsystem. The context pipeline feeds into it. The tool system feeds out of it. The error recovery wraps around it. The hooks intercept it. The state layer persists through it. The UI renders from it.
+Đây là file quan trọng nhất trong hệ thống vì nó là file duy nhất chạm vào mọi subsystem khác. Pipeline ngữ cảnh đưa vào nó. Hệ thống tool đưa ra khỏi nó. Phục hồi lỗi bao quanh nó. Hook chặn nó. Tầng state tồn tại qua nó. UI render từ nó.
 
-If you understand `query()`, you understand Claude Code. Everything else is a peripheral.
+Nếu bạn hiểu `query()`, bạn hiểu Claude Code. Mọi thứ khác là ngoại vi.

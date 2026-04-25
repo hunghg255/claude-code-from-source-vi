@@ -1,135 +1,135 @@
-# Chapter 18: What We Learned
+# Chapter 18: Những Gì Chúng Ta Học Được
 
-## Five Architectural Bets
+## Năm Canh Bạc Kiến Trúc
 
-Claude Code is not the only agentic system. It is not the first. But it made five architectural bets that distinguish it from the landscape of agent frameworks, and after nearly two thousand files and seventeen chapters, those bets deserve examination.
+Claude Code không phải là hệ thống tác nhân (agentic system) duy nhất. Nó không phải là hệ thống đầu tiên. Nhưng nó đã thực hiện năm canh bạc kiến trúc phân biệt nó với toàn cảnh các framework tác nhân, và sau gần hai nghìn tệp và mười bảy chương, những canh bạc đó xứng đáng được xem xét.
 
-### Bet 1: The Generator Loop Over Callbacks
+### Canh Bạc 1: Vòng Lặp Generator Thay Vì Callback
 
-Most agent frameworks give you a pipeline: define tools, register handlers, let the framework orchestrate. The developer writes callbacks. The framework decides when to call them.
+Hầu hết các framework tác nhân đều cho bạn một pipeline: định nghĩa tool, đăng ký handler, để framework điều phối. Lập trình viên viết callback. Framework quyết định khi nào gọi chúng.
 
-Claude Code does the opposite. The `query()` function is an async generator -- the developer owns the loop. The model streams a response, the generator yields tool calls, the caller executes them, appends results, and the generator loops. There is one function, one data flow, one place where every interaction passes through. The 10 terminal states and 7 continuation states of the generator's return type encode every possible outcome. The loop is the system.
+Claude Code làm ngược lại. Hàm `query()` là một async generator -- lập trình viên sở hữu vòng lặp. Model stream một phản hồi, generator xuất (yield) các lời gọi tool, người gọi thực thi chúng, thêm kết quả, và generator lặp lại. Có một hàm, một luồng dữ liệu, một nơi mọi tương tác đi qua. 10 trạng thái kết thúc (terminal state) và 7 trạng thái tiếp tục (continuation state) của kiểu trả về generator mã hóa mọi kết quả có thể. Vòng lặp là hệ thống.
 
-The bet was that a single generator function, even one that grew to 1,700 lines, would be more comprehensible than a distributed callback graph. After studying the source, the bet paid off. When you want to understand why a session ended, you look at one function. When you want to add a new terminal state, you add one variant to one discriminated union. The type system enforces exhaustive handling. A callback architecture would scatter this logic across dozens of files, and the interactions between callbacks would be implicit rather than visible in the control flow.
+Canh bạc là một hàm generator duy nhất, dù có thể phát triển đến 1.700 dòng, sẽ dễ hiểu hơn một đồ thị callback phân tán. Sau khi nghiên cứu mã nguồn, canh bạc đã trả giá. Khi bạn muốn hiểu tại sao một session kết thúc, bạn nhìn vào một hàm. Khi bạn muốn thêm một trạng thái kết thúc mới, bạn thêm một biến thể vào một discriminated union. Hệ thống kiểu (type system) thực thi xử lý toàn diện (exhaustive handling). Một kiến trúc callback sẽ phân tán logic này qua hàng chục tệp, và các tương tác giữa các callback sẽ là ngầm định thay vì hiển thị trong luồng điều khiển.
 
-### Bet 2: File-Based Memory Over Databases
+### Canh Bạc 2: Bộ Nhớ Dựa Trên Tệp Thay Vì Cơ Sở Dữ Liệu
 
-Chapter 11 made the case in detail, but the architectural significance extends beyond memory. The decision to use plain Markdown files instead of SQLite, a vector database, or a cloud service was a bet on transparency over capability. A database would support richer queries, faster lookups, and transactional guarantees. Files provide none of that. What files provide is trust.
+Chapter 11 đã trình bày chi tiết, nhưng tầm quan trọng kiến trúc vượt ra ngoài bộ nhớ. Quyết định sử dụng các tệp Markdown thuần thay vì SQLite, vector database, hay dịch vụ đám mây là canh bạc về tính minh bạch thay vì khả năng. Cơ sở dữ liệu sẽ hỗ trợ các truy vấn phong phú hơn, tra cứu nhanh hơn, và đảm bảo giao dịch. Tệp không cung cấp điều đó. Những gì tệp cung cấp là sự tin tưởng.
 
-A user who opens `~/.claude/projects/myapp/memory/MEMORY.md` in vim and sees exactly what the agent remembers about them has a fundamentally different relationship with the system than a user who must ask the agent "what do you remember?" and hope the answer is complete. The file-based design makes the agent's knowledge state externally observable, not just self-reported. This matters more than query performance. The LLM-powered recall system compensates for the storage simplicity with retrieval intelligence -- a Sonnet side-query selecting five relevant memories from a manifest is more precise than embedding similarity and requires zero infrastructure.
+Người dùng mở `~/.claude/projects/myapp/memory/MEMORY.md` trong vim và thấy chính xác những gì tác nhân nhớ về họ có mối quan hệ về cơ bản khác với hệ thống so với người dùng phải hỏi tác nhân "bạn nhớ gì?" và hy vọng câu trả lời đầy đủ. Thiết kế dựa trên tệp làm cho trạng thái kiến thức của tác nhân có thể quan sát từ bên ngoài, không chỉ tự báo cáo. Điều này quan trọng hơn hiệu suất truy vấn. Hệ thống recall (gợi nhớ) được cung cấp bởi LLM bù đắp cho sự đơn giản về lưu trữ với trí thông minh truy xuất -- một truy vấn phụ Sonnet chọn năm ký ức liên quan từ một bản kê chính xác hơn độ tương đồng embedding và không yêu cầu cơ sở hạ tầng.
 
-### Bet 3: Self-Describing Tools Over Central Orchestrators
+### Canh Bạc 3: Tool Tự Mô Tả Thay Vì Bộ Điều Phối Trung Tâm
 
-Agent frameworks typically provide a tool registry: you describe your tools in a central configuration, and the framework presents them to the model. Claude Code's tools describe themselves. Each `Tool` object carries its own name, description, input schema, prompt contribution, concurrency safety flag, and execution logic. The tool system's job is not to describe tools to the model -- it is to let tools describe themselves.
+Các framework tác nhân thường cung cấp một registry tool: bạn mô tả tool của mình trong cấu hình trung tâm, và framework trình bày chúng cho model. Các tool của Claude Code tự mô tả chính mình. Mỗi đối tượng `Tool` mang tên, mô tả, input schema, đóng góp prompt, cờ an toàn đồng thời, và logic thực thi của riêng nó. Nhiệm vụ của hệ thống tool không phải là mô tả tool cho model -- mà là để các tool tự mô tả chính mình.
 
-This bet pays off in extensibility. MCP tools (Chapter 15) become first-class citizens by implementing the same interface. A tool from an MCP server and a built-in tool are indistinguishable to the model. The system does not need a separate "MCP tool adapter" layer -- the wrapping produces a standard `Tool` object, and from that point forward, the existing tool pipeline handles it: permission checking, concurrent execution, result budgeting, hook interception.
+Canh bạc này có giá trị trong khả năng mở rộng. Các MCP tool (Chapter 15) trở thành công dân hạng nhất bằng cách triển khai cùng interface. Một tool từ MCP server và một built-in tool không thể phân biệt với model. Hệ thống không cần một lớp "MCP tool adapter" riêng biệt -- việc gói tạo ra một đối tượng `Tool` tiêu chuẩn, và từ điểm đó, pipeline tool hiện có xử lý nó: kiểm tra quyền, thực thi đồng thời, ngân sách kết quả, chặn hook.
 
-### Bet 4: Fork Agents for Cache Sharing
+### Canh Bạc 4: Fork Agent Để Chia Sẻ Cache
 
-Chapter 9 covered the fork mechanism: a sub-agent that starts with the parent's full conversation in its context window, sharing the parent's prompt cache. This is not a convenience optimization -- it is an architectural bet that the cache sharing model is worth the complexity of fork lifecycle management.
+Chapter 9 đã đề cập đến cơ chế fork: một sub-agent bắt đầu với toàn bộ hội thoại của parent trong cửa sổ ngữ cảnh, chia sẻ prompt cache của parent. Đây không phải là tối ưu hóa tiện lợi -- đây là canh bạc kiến trúc rằng mô hình chia sẻ cache đáng với sự phức tạp của quản lý vòng đời fork.
 
-The alternative -- spawning a fresh agent with a summary of the conversation -- is simpler but expensive. Every fresh agent pays the full cost of processing its context from scratch. A forked agent gets the parent's cached prefix for free (a 90% discount on input tokens), making it economical to spawn agents for small tasks: memory extraction, code review, verification passes. The background memory extraction agent (Chapter 11) runs after every query loop turn, and its cost is marginal precisely because it shares the parent's cache. Without fork-based cache sharing, that agent would be prohibitively expensive.
+Phương án thay thế -- tạo ra một agent mới với bản tóm tắt hội thoại -- đơn giản hơn nhưng tốn kém hơn. Mỗi agent mới phải trả toàn bộ chi phí xử lý ngữ cảnh từ đầu. Một agent được fork nhận tiền tố được cache của parent miễn phí (giảm giá 90% trên input token), làm cho nó kinh tế để tạo ra agent cho các nhiệm vụ nhỏ: trích xuất bộ nhớ, code review, các lượt xác minh. Agent trích xuất bộ nhớ nền (Chapter 11) chạy sau mỗi lượt vòng lặp query, và chi phí của nó là nhỏ chính xác vì nó chia sẻ cache của parent. Không có chia sẻ cache dựa trên fork, agent đó sẽ quá tốn kém.
 
-### Bet 5: Hooks Over Plugins
+### Canh Bạc 5: Hook Thay Vì Plugin
 
-Most extensibility systems use plugins -- code that registers capabilities and runs within the host process. Claude Code uses hooks -- external processes that run at lifecycle points and communicate through exit codes and JSON on stdin/stdout.
+Hầu hết các hệ thống mở rộng sử dụng plugin -- code đăng ký khả năng và chạy trong tiến trình host. Claude Code sử dụng hook -- các tiến trình bên ngoài chạy ở các điểm vòng đời và giao tiếp thông qua exit code và JSON trên stdin/stdout.
 
-The bet is that process isolation is worth the overhead. A plugin can crash the host. A hook crashes its own process. A plugin can leak memory into the host's heap. A hook's memory dies with its process. A plugin requires an API surface that must be versioned and maintained. A hook requires stdin, stdout, and an exit code -- a protocol that has been stable since 1971.
+Canh bạc là cô lập tiến trình đáng với overhead. Một plugin có thể làm sập host. Một hook làm sập tiến trình của chính nó. Một plugin có thể rò rỉ bộ nhớ vào heap của host. Bộ nhớ của hook chết cùng với tiến trình của nó. Một plugin yêu cầu một bề mặt API phải được phiên bản hóa và bảo trì. Một hook yêu cầu stdin, stdout, và một exit code -- một giao thức đã ổn định từ năm 1971.
 
-The overhead is real: spawning a process per hook invocation costs milliseconds that an in-process callback would not. The -70% fast path for internal callbacks (Chapter 12) shows that the system knows this cost matters. But for external hooks -- user scripts, team linters, enterprise policy servers -- the isolation guarantee makes the system safer to extend. An enterprise can deploy hook-based policy enforcement without worrying that a malformed hook script will crash their developers' sessions.
-
----
-
-## What Transfers, What Does Not
-
-Not every pattern in Claude Code generalizes. Some are consequences of scale, resources, or specific constraints that other agent builders may not share.
-
-### Patterns That Transfer to Any Agent
-
-**The generator loop pattern.** Any agent that needs to stream responses, handle tool calls, and manage multiple terminal states benefits from making the loop explicit rather than hiding it behind callbacks. The discriminated union return type -- encoding exactly why the loop stopped -- is a pattern that eliminates an entire class of "why did the agent stop?" debugging sessions.
-
-**File-based memory with LLM recall.** The specific implementation details are Claude Code's, but the principle -- simple storage combined with intelligent retrieval -- applies to any agent that needs to persist knowledge across sessions. The four-type taxonomy (user, feedback, project, reference) and the derivability test ("can this be re-derived from the current project state?") are reusable design heuristics.
-
-**Asymmetric read/write channels for remote execution.** When reads are high-frequency streams and writes are low-frequency RPCs, separating them is correct regardless of the specific transport protocol.
-
-**Bitmap pre-filters for search.** Any agent searching a large file index benefits from a 26-bit letter bitmap as a pre-filter. Four bytes per entry, one integer comparison per candidate -- the cost-to-benefit ratio is remarkable.
-
-**Prompt cache stability as an architectural concern.** If your agent uses an API with prompt caching, structuring the prompt with stable content first and volatile content last is not an optimization -- it is an architectural decision that determines your cost structure.
-
-### Patterns Specific to Claude Code's Scale
-
-**The forked terminal renderer.** Claude Code forked Ink and reimplemented the rendering pipeline with packed typed arrays, pool-based interning, and cell-level diffing because it needed 60fps streaming in a terminal. Most agents render to a web interface or a simple log output. The engineering investment only makes sense when terminal rendering is your primary UI and you are streaming at high frequency.
-
-**The 50+ startup profiling checkpoints.** Meaningful when you have hundreds of thousands of users and 0.5% sampling produces statistically significant data. For a smaller agent, a simpler timing system suffices.
-
-**Eight MCP transport types.** Claude Code supports stdio, SSE, HTTP, WebSocket, SDK, two IDE variants, and a Claude.ai proxy because it must integrate with every deployment topology. Most agents need stdio and HTTP.
-
-**The hooks snapshot security model.** Freezing hook configuration at startup and never re-reading it implicitly is a defense against a specific threat: malicious repository code modifying hooks after the user accepts the trust dialog. This matters when your agent runs in arbitrary repositories with untrusted `.claude/` configurations. An agent that only runs in trusted environments can use simpler hook management.
+Overhead là có thực: tạo ra một tiến trình trên mỗi lần gọi hook tốn mili giây mà một callback trong-tiến trình sẽ không tốn. Đường dẫn nhanh -70% cho internal callback (Chapter 12) cho thấy hệ thống biết chi phí này quan trọng. Nhưng đối với external hook -- script người dùng, linter nhóm, server chính sách doanh nghiệp -- đảm bảo cô lập làm cho hệ thống an toàn hơn để mở rộng. Một doanh nghiệp có thể triển khai thực thi chính sách dựa trên hook mà không lo rằng một hook script bị sai lệch sẽ làm sập session của các lập trình viên.
 
 ---
 
-## The Cost of Complexity
+## Những Gì Có Thể Áp Dụng, Những Gì Không
 
-Nearly two thousand files. What does that buy, and what does it cost?
+Không phải mọi pattern trong Claude Code đều có thể tổng quát hóa. Một số là hậu quả của quy mô, tài nguyên, hoặc các ràng buộc cụ thể mà các nhà xây dựng tác nhân khác có thể không chia sẻ.
 
-The file count is misleading as a complexity metric. Much of it is test infrastructure, type definitions, configuration schemas, and the forked Ink renderer. The actual behavioral complexity concentrates in a small number of high-density files: `query.ts` (1,700 lines, the agent loop), `hooks.ts` (4,900 lines, the lifecycle interception system), `REPL.tsx` (5,000 lines, the interactive orchestrator), and the memory system's prompt building functions.
+### Các Pattern Áp Dụng Cho Bất Kỳ Tác Nhân Nào
 
-The complexity comes from three sources, each with a different character:
+**Pattern vòng lặp generator.** Bất kỳ tác nhân nào cần stream phản hồi, xử lý lời gọi tool, và quản lý nhiều trạng thái kết thúc đều được lợi từ việc làm cho vòng lặp rõ ràng thay vì ẩn nó sau callback. Kiểu trả về discriminated union -- mã hóa chính xác lý do tại sao vòng lặp dừng -- là pattern loại bỏ toàn bộ lớp phiên debug "tại sao tác nhân dừng?".
 
-**Protocol diversity.** Supporting five terminal keyboard protocols, eight MCP transport types, four remote execution topologies, and seven configuration scopes is inherently complex. Each additional protocol is a linear addition to the codebase, not an exponential one -- but the sum is large. This complexity is accidental in the Brooksian sense: it comes from the environment (terminal fragmentation, MCP transport evolution, remote deployment topologies), not from the problem being solved.
+**Bộ nhớ dựa trên tệp với LLM recall.** Chi tiết triển khai cụ thể là của Claude Code, nhưng nguyên tắc -- lưu trữ đơn giản kết hợp với truy xuất thông minh -- áp dụng cho bất kỳ tác nhân nào cần lưu giữ kiến thức qua các session. Phân loại bốn kiểu (người dùng, phản hồi, dự án, tham chiếu) và bài kiểm tra khả năng tái tạo ("điều này có thể được tái tạo từ trạng thái dự án hiện tại không?") là các heuristic thiết kế có thể tái sử dụng.
 
-**Performance optimization.** The pool-based rendering, bitmap search pre-filters, sticky cache latches, and speculative tool execution each add complexity in exchange for measurable performance gains. This complexity is justified by measurement -- every optimization was preceded by profiling data that identified the bottleneck. The risk is that optimizations accumulate and interact in ways that make the hot paths harder to modify.
+**Kênh đọc/ghi bất đối xứng cho thực thi từ xa.** Khi đọc là luồng tần suất cao và ghi là RPC tần suất thấp, việc tách biệt chúng là đúng bất kể giao thức transport cụ thể.
 
-**Behavioral tuning.** The memory system's prompt instructions, the staleness warnings, the verification protocol, the "ignore memory" anti-pattern instruction -- these are not code complexity. They are prompt complexity, and they carry a different maintenance burden. When the model's behavior changes between versions, prompt instructions that were carefully tuned through evals may need re-tuning. The eval infrastructure (referenced throughout the codebase as case numbers and eval scores) is the defense against regression, but it requires ongoing investment.
+**Bộ lọc trước bitmap để tìm kiếm.** Bất kỳ tác nhân nào tìm kiếm trong chỉ mục tệp lớn đều được lợi từ bitmap chữ cái 26-bit như bộ lọc trước. Bốn byte mỗi mục, một so sánh số nguyên mỗi ứng viên -- tỷ lệ chi phí-lợi ích là đáng chú ý.
 
-The maintenance burden of this system is significant. A new engineer reading the codebase must understand not just the code paths but the eval outcomes that motivated specific prompt phrasings, the production incidents that motivated specific security checks, and the performance profiles that motivated specific optimizations. The code comments are thorough -- many include eval case numbers and before/after measurements -- but thorough comments in nearly two thousand files are themselves a reading burden.
+**Tính ổn định prompt cache như một mối quan tâm kiến trúc.** Nếu tác nhân của bạn sử dụng API với prompt caching, cấu trúc prompt với nội dung ổn định trước và nội dung dễ thay đổi sau không phải là tối ưu hóa -- đó là quyết định kiến trúc xác định cấu trúc chi phí của bạn.
 
----
+### Các Pattern Đặc Thù Cho Quy Mô Claude Code
 
-## Where Agentic Systems Are Heading
+**Terminal renderer được fork.** Claude Code đã fork Ink và tái triển khai pipeline render với packed typed array, pool-based interning, và cell-level diffing vì nó cần 60fps streaming trong terminal. Hầu hết các tác nhân render đến giao diện web hoặc đầu ra log đơn giản. Đầu tư kỹ thuật chỉ có ý nghĩa khi render terminal là UI chính của bạn và bạn đang stream ở tần suất cao.
 
-Four trends are visible from the patterns in Claude Code, and they point toward where the field is going.
+**Hơn 50 checkpoint đo hiệu suất khởi động.** Có ý nghĩa khi bạn có hàng trăm nghìn người dùng và lấy mẫu 0,5% tạo ra dữ liệu có ý nghĩa thống kê. Đối với một tác nhân nhỏ hơn, một hệ thống timing đơn giản hơn là đủ.
 
-### MCP as the Universal Protocol
+**Tám kiểu MCP transport.** Claude Code hỗ trợ stdio, SSE, HTTP, WebSocket, SDK, hai biến thể IDE, và một Claude.ai proxy vì nó phải tích hợp với mọi topo triển khai. Hầu hết các tác nhân cần stdio và HTTP.
 
-Chapter 15 described Claude Code as one of the most complete MCP clients. The significance is not Claude Code's implementation -- it is that MCP exists at all. A standardized protocol for tool discovery and invocation means that tools built for one agent work with any agent. The ecosystem effects are obvious: an MCP server for Postgres, once built, serves every agent that speaks MCP. The developer's investment in tool integration is portable.
-
-The implication for agent builders: if you are defining a custom tool protocol, you are probably making a mistake. MCP is good enough, it is getting better, and the ecosystem advantages of a standard protocol compound over time. Build an MCP client, contribute to the spec, and let the protocol evolve through community feedback.
-
-### Multi-Agent Coordination
-
-Claude Code's sub-agent system (Chapter 8), task coordination (Chapter 10), and fork mechanism (Chapter 9) are early implementations of multi-agent patterns. They solve specific problems -- cache sharing, parallel exploration, structured verification -- but they also reveal the fundamental challenge: coordination overhead.
-
-Every message between agents consumes tokens. Every fork shares a cache but adds a conversation branch that the parent must eventually reconcile. The Task system's state machine (queued, running, completed, failed, cancelled) is coordination machinery that adds complexity without adding capability. As agents become more capable, the pressure will shift from "how do we coordinate multiple agents?" to "how do we make one agent capable enough that coordination is unnecessary?"
-
-The current evidence suggests both approaches will coexist. Simple tasks will use single agents. Complex tasks will use coordinated multi-agent systems. The engineering challenge is making the coordination overhead low enough that the crossover point favors multi-agent for genuinely parallel work, not just for tasks that are complex.
-
-### Persistent Memory
-
-Claude Code's memory system is version 1 of persistent agent memory. The file-based design, the four-type taxonomy, the LLM-powered recall, the staleness system, and the KAIROS mode for long-running sessions are all first-generation solutions to a problem that will evolve significantly.
-
-Future memory systems will likely add structured retrieval (the current system retrieves whole files; future systems might retrieve specific facts), cross-project transfer learning (user preferences that apply everywhere, project conventions that do not), and collaborative memory (Chapter 11's team memory is a first step, but the sync, conflict resolution, and access control are minimal).
-
-The open question is whether the file-based approach scales. At 200 memories per project, it works. At 2,000 memories per project, the Sonnet side-query's manifest becomes too large, the consolidation becomes too expensive, and the index exceeds its caps. The architectural bet on files-over-databases will face its hardest test as usage grows.
-
-### Autonomous Operation
-
-The KAIROS mode, the background memory extraction agent, the auto-dream consolidation, the speculative tool execution -- these are all steps toward autonomous operation. The agent does useful work without being asked: it remembers what you forgot to tell it to remember, it consolidates its own knowledge while you sleep, it starts executing the next tool before the current response is complete.
-
-The trajectory is clear. Future agents will be less reactive and more proactive. They will notice patterns the user has not described, suggest corrections the user has not requested, and maintain their own knowledge without explicit `/remember` commands. Claude Code's memory system, with its background extraction safety net and its prompt-engineered "what to save" heuristics, is the prototype for this future.
-
-The constraint is trust. Autonomous operation requires the user to trust that the agent will do the right thing when unattended. The file-based memory, the observable hook system, the staleness warnings, the permission dialogs -- all of these exist because trust must be earned, not assumed. The path to more autonomous agents runs through more transparent agents.
+**Mô hình bảo mật snapshot hook.** Đóng băng cấu hình hook khi khởi động và không bao giờ đọc lại ngầm là phòng thủ chống lại một mối đe dọa cụ thể: code repository độc hại sửa đổi hook sau khi người dùng chấp nhận hộp thoại tin cậy. Điều này quan trọng khi tác nhân của bạn chạy trong các repository tùy ý với cấu hình `.claude/` không đáng tin cậy. Một tác nhân chỉ chạy trong môi trường đáng tin cậy có thể sử dụng quản lý hook đơn giản hơn.
 
 ---
 
-## Closing
+## Chi Phí Của Sự Phức Tạp
 
-Seventeen chapters. Six core abstractions. A generator loop at the center, tools extending outward, memory reaching backward through time, hooks guarding the perimeter, a rendering engine translating it all into characters on a screen, and MCP connecting it to the world beyond the codebase.
+Gần hai nghìn tệp. Điều đó mua được gì và tốn gì?
 
-The deepest pattern in Claude Code is not any single technique. It is the recurring decision to push complexity to the boundaries. The rendering system pushes complexity to the pools and the diff -- inside the pipeline, everything is integer comparisons. The input system pushes complexity to the tokenizer and the keybinding resolver -- inside the handlers, everything is typed actions. The memory system pushes complexity to the write protocol and the recall selector -- inside the conversation, everything is context. The agent loop pushes complexity to the terminal states and the tool system -- inside the loop, it is just: stream, collect, execute, append, repeat.
+Số lượng tệp là một chỉ số phức tạp gây hiểu nhầm. Phần lớn là cơ sở hạ tầng kiểm thử, định nghĩa kiểu, schema cấu hình, và Ink renderer được fork. Sự phức tạp hành vi thực sự tập trung trong một số ít tệp mật độ cao: `query.ts` (1.700 dòng, vòng lặp tác nhân), `hooks.ts` (4.900 dòng, hệ thống chặn vòng đời), `REPL.tsx` (5.000 dòng, bộ điều phối tương tác), và các hàm xây dựng prompt của hệ thống bộ nhớ.
 
-Each boundary absorbs chaos and exports order. Raw bytes become `ParsedKey`. Markdown files become recalled memories. MCP JSON-RPC becomes `Tool` objects. Hook exit codes become permission decisions. On one side of each boundary, the world is messy -- five keyboard protocols, fragile OAuth servers, stale memories, untrusted repository hooks. On the other side, the world is typed, bounded, and exhaustively handled.
+Sự phức tạp đến từ ba nguồn, mỗi nguồn có tính chất khác nhau:
 
-If you are building an agentic system, this is the transferable lesson. Not the specific techniques -- you may not need pool-based rendering or KAIROS mode or eight MCP transports. But the principle: define your boundaries, absorb complexity there, and keep everything between them clean. The boundaries are where the engineering is hard. The interior is where the engineering is pleasant. Design for pleasant interiors, and invest your complexity budget at the edges.
+**Sự đa dạng giao thức.** Hỗ trợ năm giao thức bàn phím terminal, tám kiểu MCP transport, bốn topo thực thi từ xa, và bảy phạm vi cấu hình là phức tạp vốn có. Mỗi giao thức bổ sung là một bổ sung tuyến tính vào codebase, không phải số mũ -- nhưng tổng thì lớn. Sự phức tạp này là ngẫu nhiên theo nghĩa Brooksian: nó đến từ môi trường (phân mảnh terminal, tiến hóa MCP transport, topo triển khai từ xa), không phải từ vấn đề đang được giải quyết.
 
-The source code is open. The crab has the map in its claw. Go read it.
+**Tối ưu hóa hiệu suất.** Pool-based rendering, bộ lọc trước bitmap search, sticky cache latch, và thực thi tool đầu cơ đều thêm phức tạp để đổi lấy lợi ích hiệu suất có thể đo lường. Sự phức tạp này được biện minh bởi phép đo -- mỗi tối ưu hóa đều được đi trước bởi dữ liệu profiling xác định điểm nghẽn. Rủi ro là các tối ưu hóa tích lũy và tương tác theo cách làm cho các đường dẫn nóng (hot path) khó sửa đổi hơn.
+
+**Điều chỉnh hành vi.** Hướng dẫn prompt của hệ thống bộ nhớ, cảnh báo staleness, giao thức xác minh, hướng dẫn chống pattern "bỏ qua bộ nhớ" -- đây không phải là phức tạp code. Chúng là phức tạp prompt, và chúng mang một gánh nặng bảo trì khác. Khi hành vi model thay đổi giữa các phiên bản, các hướng dẫn prompt được tinh chỉnh cẩn thận qua eval có thể cần tinh chỉnh lại. Cơ sở hạ tầng eval (được tham chiếu trong toàn codebase dưới dạng số trường hợp và điểm eval) là phòng thủ chống lại regression, nhưng nó yêu cầu đầu tư liên tục.
+
+Gánh nặng bảo trì của hệ thống này là đáng kể. Một kỹ sư mới đọc codebase phải hiểu không chỉ các đường dẫn code mà còn các kết quả eval đã thúc đẩy các cụm từ prompt cụ thể, các sự cố production đã thúc đẩy các kiểm tra bảo mật cụ thể, và các hồ sơ hiệu suất đã thúc đẩy các tối ưu hóa cụ thể. Các comment code rất kỹ lưỡng -- nhiều comment bao gồm số trường hợp eval và các phép đo trước/sau -- nhưng comment kỹ lưỡng trong gần hai nghìn tệp tự nó là một gánh nặng đọc.
+
+---
+
+## Hướng Đi Của Các Hệ Thống Tác Nhân
+
+Bốn xu hướng được nhìn thấy từ các pattern trong Claude Code, và chúng chỉ ra nơi lĩnh vực đang hướng đến.
+
+### MCP Như Giao Thức Phổ Quát
+
+Chapter 15 mô tả Claude Code là một trong những MCP client hoàn chỉnh nhất. Tầm quan trọng không phải là triển khai của Claude Code -- mà là MCP tồn tại. Một giao thức chuẩn hóa cho khám phá và gọi tool có nghĩa là các tool được xây dựng cho một tác nhân sẽ hoạt động với bất kỳ tác nhân nào. Các hiệu ứng hệ sinh thái là rõ ràng: một MCP server cho Postgres, một khi được xây dựng, phục vụ mọi tác nhân nói MCP. Đầu tư của lập trình viên vào tích hợp tool là có thể di chuyển.
+
+Hàm ý cho các nhà xây dựng tác nhân: nếu bạn đang định nghĩa một giao thức tool tùy chỉnh, bạn có thể đang mắc sai lầm. MCP đủ tốt, nó đang được cải thiện, và các lợi thế hệ sinh thái của một giao thức chuẩn tích lũy theo thời gian. Xây dựng một MCP client, đóng góp vào spec, và để giao thức phát triển qua phản hồi cộng đồng.
+
+### Điều Phối Đa Tác Nhân
+
+Hệ thống sub-agent của Claude Code (Chapter 8), điều phối nhiệm vụ (Chapter 10), và cơ chế fork (Chapter 9) là những triển khai sớm của các pattern đa tác nhân. Chúng giải quyết các vấn đề cụ thể -- chia sẻ cache, khám phá song song, xác minh có cấu trúc -- nhưng chúng cũng tiết lộ thách thức cơ bản: overhead điều phối.
+
+Mỗi thông điệp giữa các tác nhân tiêu thụ token. Mỗi lần fork chia sẻ cache nhưng thêm một nhánh hội thoại mà parent cuối cùng phải đối chiếu. State machine của hệ thống Task (queued, running, completed, failed, cancelled) là máy móc điều phối thêm phức tạp mà không thêm khả năng. Khi các tác nhân trở nên có khả năng hơn, áp lực sẽ chuyển từ "làm thế nào để điều phối nhiều tác nhân?" sang "làm thế nào để làm cho một tác nhân đủ có khả năng để điều phối là không cần thiết?"
+
+Bằng chứng hiện tại gợi ý cả hai cách tiếp cận sẽ cùng tồn tại. Các nhiệm vụ đơn giản sẽ sử dụng tác nhân đơn. Các nhiệm vụ phức tạp sẽ sử dụng các hệ thống đa tác nhân được điều phối. Thách thức kỹ thuật là làm cho overhead điều phối đủ thấp để điểm giao thoa ưu tiên đa tác nhân cho công việc thực sự song song, không chỉ cho các nhiệm vụ phức tạp.
+
+### Bộ Nhớ Liên Tục
+
+Hệ thống bộ nhớ của Claude Code là phiên bản 1 của bộ nhớ tác nhân liên tục. Thiết kế dựa trên tệp, phân loại bốn kiểu, LLM-powered recall, hệ thống staleness, và chế độ KAIROS cho các session dài hạn đều là các giải pháp thế hệ đầu tiên cho một vấn đề sẽ phát triển đáng kể.
+
+Các hệ thống bộ nhớ tương lai có thể sẽ thêm truy xuất có cấu trúc (hệ thống hiện tại truy xuất toàn bộ tệp; các hệ thống tương lai có thể truy xuất các sự kiện cụ thể), học chuyển giao liên dự án (tùy chọn người dùng áp dụng ở mọi nơi, quy ước dự án thì không), và bộ nhớ hợp tác (bộ nhớ nhóm của Chapter 11 là bước đầu tiên, nhưng đồng bộ hóa, giải quyết xung đột, và kiểm soát truy cập là tối thiểu).
+
+Câu hỏi mở là liệu cách tiếp cận dựa trên tệp có mở rộng được không. Ở 200 ký ức mỗi dự án, nó hoạt động. Ở 2.000 ký ức mỗi dự án, bản kê của truy vấn phụ Sonnet trở nên quá lớn, hợp nhất (consolidation) trở nên quá tốn kém, và chỉ mục vượt quá giới hạn của nó. Canh bạc kiến trúc về tệp-thay-vì-cơ-sở-dữ-liệu sẽ đối mặt với bài kiểm tra khó nhất khi mức sử dụng tăng.
+
+### Hoạt Động Tự Chủ
+
+Chế độ KAIROS, agent trích xuất bộ nhớ nền, auto-dream consolidation, thực thi tool đầu cơ -- đây đều là các bước hướng đến hoạt động tự chủ. Tác nhân thực hiện công việc hữu ích mà không cần được yêu cầu: nó nhớ những gì bạn quên nói nó nhớ, nó hợp nhất kiến thức của chính mình trong khi bạn ngủ, nó bắt đầu thực thi tool tiếp theo trước khi phản hồi hiện tại hoàn tất.
+
+Quỹ đạo rõ ràng. Các tác nhân tương lai sẽ ít phản ứng hơn và chủ động hơn. Chúng sẽ nhận thấy các pattern mà người dùng chưa mô tả, đề xuất sửa chữa mà người dùng chưa yêu cầu, và duy trì kiến thức của chính mình mà không có lệnh `/remember` rõ ràng. Hệ thống bộ nhớ của Claude Code, với lưới an toàn trích xuất nền và các heuristic "cần lưu gì" được kỹ thuật prompt, là nguyên mẫu cho tương lai này.
+
+Ràng buộc là sự tin tưởng. Hoạt động tự chủ đòi hỏi người dùng phải tin tưởng rằng tác nhân sẽ làm đúng khi không có người giám sát. Bộ nhớ dựa trên tệp, hệ thống hook có thể quan sát, cảnh báo staleness, hộp thoại xác nhận quyền -- tất cả những thứ này tồn tại vì sự tin tưởng phải được kiếm được, không phải giả định. Con đường đến các tác nhân tự chủ hơn đi qua các tác nhân minh bạch hơn.
+
+---
+
+## Lời Kết
+
+Mười bảy chương. Sáu trừu tượng cốt lõi. Một vòng lặp generator ở trung tâm, các tool mở rộng ra ngoài, bộ nhớ vươn ngược qua thời gian, hook canh giữ vành đai, một công cụ render dịch tất cả thành các ký tự trên màn hình, và MCP kết nối nó với thế giới bên ngoài codebase.
+
+Pattern sâu sắc nhất trong Claude Code không phải là bất kỳ kỹ thuật đơn lẻ nào. Đó là quyết định lặp đi lặp lại để đẩy sự phức tạp ra các ranh giới. Hệ thống render đẩy sự phức tạp đến các pool và diff -- bên trong pipeline, mọi thứ đều là so sánh số nguyên. Hệ thống input đẩy sự phức tạp đến tokenizer và keybinding resolver -- bên trong các handler, mọi thứ đều là typed action. Hệ thống bộ nhớ đẩy sự phức tạp đến giao thức ghi và bộ chọn recall -- bên trong hội thoại, mọi thứ đều là ngữ cảnh. Vòng lặp tác nhân đẩy sự phức tạp đến các trạng thái kết thúc và hệ thống tool -- bên trong vòng lặp, đó chỉ là: stream, thu thập, thực thi, thêm vào, lặp lại.
+
+Mỗi ranh giới hấp thụ hỗn loạn và xuất ra trật tự. Byte thô trở thành `ParsedKey`. Tệp Markdown trở thành ký ức được gợi nhớ. MCP JSON-RPC trở thành đối tượng `Tool`. Exit code hook trở thành quyết định xác nhận quyền. Ở một phía của mỗi ranh giới, thế giới lộn xộn -- năm giao thức bàn phím, các OAuth server dễ hỏng, bộ nhớ cũ, hook repository không đáng tin cậy. Ở phía kia, thế giới được gõ, giới hạn, và được xử lý toàn diện.
+
+Nếu bạn đang xây dựng một hệ thống tác nhân, đây là bài học có thể chuyển giao. Không phải các kỹ thuật cụ thể -- bạn có thể không cần pool-based rendering hay chế độ KAIROS hay tám MCP transport. Nhưng nguyên tắc: xác định các ranh giới của bạn, hấp thụ sự phức tạp ở đó, và giữ cho mọi thứ giữa chúng sạch sẽ. Các ranh giới là nơi kỹ thuật phức tạp. Nội thất là nơi kỹ thuật thú vị. Thiết kế cho nội thất thú vị, và đầu tư ngân sách phức tạp của bạn ở các cạnh.
+
+Mã nguồn là mở. Con cua có bản đồ trong càng. Hãy đọc nó.

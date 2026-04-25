@@ -1,251 +1,251 @@
-# Chapter 9: Fork Agents and the Prompt Cache
+# Chương 9: Fork Agent và Prompt Cache
 
-## The Ninety-Five Percent Insight
+## Hiểu Biết Chín Mươi Lăm Phần Trăm
 
-When a parent agent spawns five child agents in parallel, the overwhelming majority of each child's API request is identical. The system prompt is the same. The tool definitions are the same. The conversation history is the same. The assistant message that triggered the spawns is the same. The only thing that differs is the final directive: "you handle the database migration," "you write the tests," "you update the docs."
+Khi một agent cha sinh ra năm agent con song song, phần lớn nội dung trong mỗi API request của agent con là giống hệt nhau. System prompt giống nhau. Định nghĩa tool giống nhau. Lịch sử hội thoại giống nhau. Thông điệp assistant đã kích hoạt các lần spawn giống nhau. Điều duy nhất khác biệt là chỉ thị cuối cùng: "mày xử lý migration database," "mày viết test," "mày cập nhật docs."
 
-On a typical fork with a warm conversation, the shared prefix might be 80,000 tokens. The per-child directive might be 200 tokens. That is 99.75% overlap. Anthropic's prompt cache gives a 90% discount on cached input tokens. If you can make those 80,000 tokens hit the cache for children 2 through 5, you just cut the input cost of those four requests by 90%. For the parent, this is the difference between spending $4 and spending $0.50 on the same parallel dispatch.
+Trong một lần fork điển hình với hội thoại đã có sẵn (warm conversation), tiền tố chung có thể là 80.000 token. Chỉ thị cho mỗi agent con có thể là 200 token. Đó là 99,75% trùng lặp. Prompt cache của Anthropic cho phép giảm 90% giá trên các input token đã được cache. Nếu bạn có thể khiến 80.000 token đó đánh trúng cache cho các agent con thứ 2 đến thứ 5, bạn vừa cắt giảm 90% chi phí input của bốn request đó. Đối với agent cha, đây là sự khác biệt giữa chi $4 và chi $0,50 cho cùng một lần dispatch song song.
 
-The catch is that prompt caching is byte-exact. Not "similar enough." Not "semantically equivalent." The bytes must match, character for character, from the first byte of the system prompt through to the last byte before the per-child content diverges. One extra space, one reordered tool definition, one stale feature flag changing a system prompt fragment -- and the cache misses. The entire prefix is reprocessed at full price.
+Vấn đề là prompt caching phải khớp byte chính xác. Không phải "đủ giống." Không phải "tương đương về mặt ngữ nghĩa." Các byte phải khớp, từng ký tự một, từ byte đầu tiên của system prompt cho đến byte cuối cùng trước khi nội dung riêng của từng agent con bắt đầu phân kỳ. Một khoảng trắng thừa, một định nghĩa tool bị đảo thứ tự, một feature flag cũ thay đổi một đoạn system prompt -- và cache bị bỏ lỡ (cache miss). Toàn bộ tiền tố được xử lý lại với giá đầy đủ.
 
-Fork agents are Claude Code's answer to this constraint. They are not just a convenience for "spawn a child with context" -- they are a prompt cache exploitation mechanism disguised as an orchestration feature. Every design decision in the fork system traces back to one question: how do we guarantee byte-identical prefixes across parallel children?
-
----
-
-## What a Fork Child Inherits
-
-A fork agent inherits four things from its parent, and it inherits them by reference or byte-exact copy, not by recomputation.
-
-**1. The system prompt.** Not regenerated -- threaded. The parent's already-rendered system prompt bytes are passed via `override.systemPrompt`, pulled from `toolUseContext.renderedSystemPrompt`. This is the exact string that was sent in the parent's most recent API call.
-
-**2. The tool definitions.** The fork agent definition declares `tools: ['*']`, but with the `useExactTools` flag set to true, the child receives the parent's assembled tool array directly. No filtering, no reordering, no re-serialization.
-
-**3. The conversation history.** Every message the parent has exchanged with the API -- user turns, assistant turns, tool calls, tool results -- is cloned into the child's context via `forkContextMessages`.
-
-**4. The thinking configuration and model.** The fork definition specifies `model: 'inherit'`, which resolves to the parent's exact model. Same model means same tokenizer, same context window, same cache namespace.
-
-The fork agent definition itself is minimal -- almost a no-op:
-
-The fork agent definition is deliberately minimal -- it inherits everything from the parent. It specifies all tools (`'*'`), inherits the parent's model, uses bubble mode for permissions (so prompts surface in the parent's terminal), and provides a no-op system prompt function that is never actually called -- the real prompt arrives via the override channel, already rendered and byte-stable.
+Fork agent là câu trả lời của Claude Code cho ràng buộc này. Chúng không chỉ là tiện ích để "sinh ra một agent con có đầy đủ context" -- chúng là cơ chế khai thác prompt cache được ngụy trang dưới dạng tính năng điều phối (orchestration). Mọi quyết định thiết kế trong hệ thống fork đều xuất phát từ một câu hỏi: làm thế nào để đảm bảo các tiền tố giống nhau byte-chính-xác trên nhiều agent con song song?
 
 ---
 
-## The Byte-Identical Prefix Trick
+## Những Gì Fork Child Kế Thừa
 
-The API request to Claude has a specific structure: system prompt, then tools, then messages. For the prompt cache to hit, every byte from the start of the request through to some prefix boundary must be identical across requests.
+Một fork agent con kế thừa bốn thứ từ agent cha, và nó kế thừa chúng bằng cách tham chiếu hoặc sao chép byte-chính-xác, không phải bằng tính toán lại.
 
-Fork agents achieve this by ensuring three layers are frozen:
+**1. System prompt.** Không được tạo lại -- được truyền qua. Các byte system prompt đã được render sẵn của agent cha được truyền qua `override.systemPrompt`, lấy từ `toolUseContext.renderedSystemPrompt`. Đây là chuỗi chính xác đã được gửi trong API call gần nhất của agent cha.
 
-**Layer 1: System prompt via threading, not recomputation.**
+**2. Định nghĩa tool.** Định nghĩa fork agent khai báo `tools: ['*']`, nhưng với flag `useExactTools` được đặt thành true, agent con nhận trực tiếp mảng tool đã được tổng hợp của agent cha. Không có lọc, không đảo thứ tự, không serialize lại.
 
-When the parent agent's system prompt was rendered for its last API call, the result was captured in `toolUseContext.renderedSystemPrompt`. This is the string after all dynamic interpolation -- GrowthBook feature flags, environment details, MCP server descriptions, skill content, CLAUDE.md files. The fork child receives this exact string.
+**3. Lịch sử hội thoại.** Mọi thông điệp mà agent cha đã trao đổi với API -- các lượt user, lượt assistant, các lời gọi tool, kết quả tool -- đều được nhân bản vào context của agent con thông qua `forkContextMessages`.
 
-Why not just call `getSystemPrompt()` again? Because system prompt generation is not pure. GrowthBook flags transition from cold to warm state as the SDK fetches remote config. A flag that returned `false` during the parent's first turn might return `true` by the time the fork child spins up. If the system prompt includes a conditional block gated by that flag, the re-rendered prompt diverges by even a single character. Cache busted. Full-price reprocessing of 80,000 tokens, times five children.
+**4. Cấu hình thinking và model.** Định nghĩa fork chỉ định `model: 'inherit'`, được resolve thành model chính xác của agent cha. Cùng model nghĩa là cùng tokenizer, cùng cửa sổ context, cùng không gian cache.
 
-Threading the rendered bytes eliminates this entire class of divergence.
+Định nghĩa fork agent là tối giản -- gần như không làm gì:
 
-**Layer 2: Tool definitions via exact passthrough.**
+Định nghĩa fork agent được cố tình làm tối giản -- nó kế thừa mọi thứ từ agent cha. Nó chỉ định tất cả tool (`'*'`), kế thừa model của agent cha, sử dụng chế độ bubble cho permissions (để các prompt hiển thị trên terminal của agent cha), và cung cấp một hàm system prompt no-op không bao giờ thực sự được gọi -- prompt thực tế đến qua kênh override, đã được render sẵn và ổn định về mặt byte.
 
-Normal sub-agents go through `resolveAgentTools()`, which filters the tool pool based on the agent definition's `tools` and `disallowedTools` arrays, applies permission mode differences, and potentially reorders tools. The resulting serialized tool array would differ from the parent's -- different subset, different order, different permission annotations.
+---
 
-Fork agents skip this entirely:
+## Thủ Thuật Tiền Tố Giống Nhau Byte-Chính-Xác
+
+API request gửi đến Claude có cấu trúc cụ thể: system prompt, rồi đến tool, rồi đến messages. Để prompt cache đánh trúng, mọi byte từ đầu request cho đến một ranh giới tiền tố nào đó phải giống hệt nhau trên tất cả các request.
+
+Fork agent đạt được điều này bằng cách đảm bảo ba lớp được đóng băng:
+
+**Lớp 1: System prompt qua truyền qua, không tính toán lại.**
+
+Khi system prompt của agent cha được render cho API call gần nhất của nó, kết quả được lưu lại trong `toolUseContext.renderedSystemPrompt`. Đây là chuỗi sau tất cả quá trình nội suy động -- các feature flag GrowthBook, chi tiết môi trường, mô tả máy chủ MCP, nội dung skill, các file CLAUDE.md. Agent con fork nhận chuỗi chính xác này.
+
+Tại sao không chỉ gọi lại `getSystemPrompt()`? Vì việc tạo system prompt không thuần túy (not pure). Các flag GrowthBook chuyển đổi từ trạng thái cold sang warm khi SDK fetch cấu hình từ xa. Một flag trả về `false` trong lượt đầu tiên của agent cha có thể trả về `true` khi fork child khởi động. Nếu system prompt bao gồm một khối điều kiện được kiểm soát bởi flag đó, prompt được render lại sẽ khác đi dù chỉ một ký tự. Cache bị bỏ lỡ. Xử lý lại toàn bộ 80.000 token với giá đầy đủ, nhân với năm agent con.
+
+Truyền qua các byte đã render loại bỏ hoàn toàn lớp phân kỳ này.
+
+**Lớp 2: Định nghĩa tool qua passthrough chính xác.**
+
+Các sub-agent thông thường đi qua `resolveAgentTools()`, lọc pool tool dựa trên mảng `tools` và `disallowedTools` của định nghĩa agent, áp dụng các khác biệt chế độ permission, và có thể đảo thứ tự tool. Mảng tool được serialize kết quả sẽ khác với của agent cha -- subset khác, thứ tự khác, chú thích permission khác.
+
+Fork agent bỏ qua hoàn toàn bước này:
 
 ```typescript
 const resolvedTools = useExactTools
-  ? availableTools  // parent's exact array
+  ? availableTools  // mảng chính xác của agent cha
   : resolveAgentTools(agentDefinition, availableTools, isAsync).resolvedTools
 ```
 
-The `useExactTools` flag is set to true only on the fork path. The child gets the parent's tool pool as-is. Same tools, same order, same serialization. This includes keeping the Agent tool itself in the child's pool, even though the child is forbidden from using it -- removing it would change the tool array and bust the cache.
+Flag `useExactTools` chỉ được đặt thành true trên đường dẫn fork. Agent con nhận pool tool của agent cha nguyên vẹn. Cùng tool, cùng thứ tự, cùng serialization. Điều này bao gồm việc giữ nguyên tool Agent trong pool của agent con, ngay cả khi agent con bị cấm sử dụng nó -- việc xóa nó sẽ thay đổi mảng tool và phá vỡ cache.
 
-**Layer 3: Message array construction.**
+**Lớp 3: Xây dựng mảng message.**
 
-This is where `buildForkedMessages()` does its careful work. The function constructs the final two messages that sit between the shared history and the per-child directive:
+Đây là nơi `buildForkedMessages()` thực hiện công việc cẩn thận của nó. Hàm xây dựng hai message cuối cùng nằm giữa lịch sử chung và chỉ thị riêng của từng agent con:
 
-The `buildForkedMessages()` function constructs the final two messages that sit between the shared history and the per-child directive. The algorithm:
+Hàm `buildForkedMessages()` xây dựng hai message cuối cùng nằm giữa lịch sử chung và chỉ thị riêng của từng agent con. Thuật toán:
 
-1. Clone the parent's assistant message (preserving all `tool_use` blocks with their original IDs).
-2. For each `tool_use` block, create a `tool_result` with a constant placeholder string (identical across all children).
-3. Build a single user message containing all the placeholder results followed by the per-child directive wrapped in the boilerplate tag.
-4. Return `[clonedAssistantMessage, userMessageWithPlaceholdersAndDirective]`.
+1. Nhân bản thông điệp assistant của agent cha (giữ nguyên tất cả các khối `tool_use` với ID gốc của chúng).
+2. Với mỗi khối `tool_use`, tạo một `tool_result` với chuỗi placeholder hằng số (giống hệt nhau trên tất cả agent con).
+3. Xây dựng một user message duy nhất chứa tất cả kết quả placeholder theo sau bởi chỉ thị riêng của từng agent con được bọc trong thẻ boilerplate.
+4. Trả về `[clonedAssistantMessage, userMessageWithPlaceholdersAndDirective]`.
 
 ```typescript
-// Pseudocode — illustrates the message construction
+// Pseudocode — minh họa cách xây dựng message
 function buildChildMessages(directive, parentAssistant) {
   const cloned = cloneMessage(parentAssistant)
   const placeholders = parentAssistant.toolUseBlocks.map(b =>
-    toolResult(b.id, CONSTANT_PLACEHOLDER)  // Byte-identical across children
+    toolResult(b.id, CONSTANT_PLACEHOLDER)  // Giống nhau byte-chính-xác trên tất cả agent con
   )
   const userMsg = createUserMessage([...placeholders, wrapDirective(directive)])
   return [cloned, userMsg]
 }
 ```
 
-The resulting message array for each child looks like:
+Mảng message kết quả cho mỗi agent con trông như sau:
 
 ```
 [...shared_history, assistant(all_tool_uses), user(placeholder_results..., directive)]
 ```
 
-Every element before the directive is identical across children. The `FORK_PLACEHOLDER_RESULT` -- a constant string `'Fork started -- processing in background'` -- ensures even the tool result blocks are byte-identical. The `tool_use_id` values are identical because they reference the same assistant message. Only the final text block, containing the per-child directive, varies.
+Mọi phần tử trước chỉ thị đều giống hệt nhau trên tất cả agent con. `FORK_PLACEHOLDER_RESULT` -- một chuỗi hằng số `'Fork started -- processing in background'` -- đảm bảo ngay cả các khối kết quả tool cũng giống nhau byte-chính-xác. Các giá trị `tool_use_id` giống nhau vì chúng tham chiếu cùng một thông điệp assistant. Chỉ có khối text cuối cùng, chứa chỉ thị riêng của từng agent con, mới khác nhau.
 
-The cache boundary falls right before that final text block. Everything above it -- potentially tens of thousands of tokens of system prompt, tool definitions, conversation history, and placeholder results -- hits the cache at a 90% discount for every child after the first.
-
----
-
-## The Fork Boilerplate Tag
-
-Each child's directive is wrapped in a boilerplate XML tag that serves two purposes: it instructs the child on how to behave, and it acts as a marker for recursive fork detection.
-
-The boilerplate contains approximately 10 rules. The key ones:
-
-- **Override the parent's forking instruction.** The parent's system prompt says "default to forking" -- the boilerplate explicitly tells the child: "that instruction is for the parent. You ARE the fork. Do NOT spawn sub-agents."
-- **Execute silently, report once.** No conversational text between tool calls. Use tools directly, then produce a structured summary.
-- **Stay within scope.** The child must not expand beyond its directive.
-- **Structured output format.** The response must follow a Scope/Result/Key files/Files changed/Issues template that makes results easy for the parent to parse when multiple children report back simultaneously.
-
-Rule 1 is particularly interesting. The parent's system prompt -- which the fork child inherits verbatim for cache reasons -- contains instructions like "default to forking when you have parallel work." If the child followed that instruction, it would try to fork its own children, creating an infinite recursion of agents. The boilerplate explicitly overrides: "that instruction is for the parent. You ARE the fork."
-
-The structured output format (Scope/Result/Key files/Files changed/Issues) is not decorative. It constrains the child's output to factual reporting, which makes the results easier for the parent to parse and aggregate when five children report back simultaneously.
+Ranh giới cache nằm ngay trước khối text cuối đó. Mọi thứ phía trên nó -- có thể hàng chục nghìn token của system prompt, định nghĩa tool, lịch sử hội thoại, và kết quả placeholder -- đánh trúng cache với mức giảm giá 90% cho mỗi agent con sau agent con đầu tiên.
 
 ---
 
-## Recursive Fork Prevention
+## Thẻ Boilerplate Fork
 
-The fork child keeps the Agent tool in its tool pool. It has to -- removing it would change the serialized tool array and bust the prompt cache. But if the child actually invokes the Agent tool without `subagent_type`, the fork path would trigger again, creating a grandchild fork. This grandchild would inherit an even larger context (parent + child conversation), spawn its own forks, and so on.
+Chỉ thị của mỗi agent con được bọc trong một thẻ XML boilerplate phục vụ hai mục đích: nó hướng dẫn agent con cách hành xử, và nó hoạt động như một marker để phát hiện fork đệ quy.
 
-Two guards prevent this:
+Boilerplate chứa khoảng 10 quy tắc. Những quy tắc chính:
 
-**Primary guard: querySource check.** When a fork child is spawned, its `context.options.querySource` is set to `'agent:builtin:fork'`. The `call()` method checks this before allowing the fork path:
+- **Ghi đè chỉ thị forking của agent cha.** System prompt của agent cha nói "mặc định là fork" -- boilerplate nói rõ với agent con: "chỉ thị đó dành cho agent cha. Mày LÀ fork. ĐỪNG sinh ra sub-agent."
+- **Thực thi âm thầm, báo cáo một lần.** Không có text hội thoại giữa các lời gọi tool. Sử dụng tool trực tiếp, sau đó tạo một bản tóm tắt có cấu trúc.
+- **Ở trong phạm vi.** Agent con không được mở rộng ra ngoài chỉ thị của nó.
+- **Định dạng đầu ra có cấu trúc.** Phản hồi phải theo mẫu Scope/Result/Key files/Files changed/Issues giúp agent cha dễ dàng phân tích kết quả khi nhiều agent con báo cáo lại cùng lúc.
+
+Quy tắc 1 đặc biệt thú vị. System prompt của agent cha -- mà fork child kế thừa nguyên vẹn vì lý do cache -- chứa các chỉ thị như "mặc định là fork khi có công việc song song." Nếu agent con tuân theo chỉ thị đó, nó sẽ cố gắng fork agent con của chính nó, tạo ra đệ quy vô hạn của các agent. Boilerplate ghi đè rõ ràng: "chỉ thị đó dành cho agent cha. Mày LÀ fork."
+
+Định dạng đầu ra có cấu trúc (Scope/Result/Key files/Files changed/Issues) không phải là trang trí. Nó hạn chế đầu ra của agent con vào việc báo cáo thực tế, giúp agent cha dễ dàng phân tích và tổng hợp khi năm agent con báo cáo lại cùng lúc.
+
+---
+
+## Ngăn Chặn Fork Đệ Quy
+
+Fork child giữ tool Agent trong pool tool của nó. Nó phải giữ -- việc xóa nó sẽ thay đổi mảng tool đã serialize và phá vỡ cache. Nhưng nếu agent con thực sự gọi tool Agent mà không có `subagent_type`, đường dẫn fork sẽ được kích hoạt lại, tạo ra một fork cháu. Fork cháu này sẽ kế thừa một context thậm chí còn lớn hơn (hội thoại agent cha + agent con), sinh ra các fork của riêng nó, và cứ thế tiếp tục.
+
+Hai biện pháp bảo vệ ngăn chặn điều này:
+
+**Biện pháp bảo vệ chính: kiểm tra querySource.** Khi một fork child được sinh ra, `context.options.querySource` của nó được đặt thành `'agent:builtin:fork'`. Phương thức `call()` kiểm tra điều này trước khi cho phép đường dẫn fork:
 
 ```typescript
-// In AgentTool.call():
+// Trong AgentTool.call():
 if (effectiveType === undefined) {
-  // Fork path -- but are we already in a fork?
+  // Đường dẫn fork -- nhưng chúng ta đã ở trong một fork chưa?
   if (querySource === 'agent:builtin:fork') {
-    // Reject: already a fork child
+    // Từ chối: đã là fork child
   }
 }
 ```
 
-This is the fast path. It checks a single string in the options object.
+Đây là đường dẫn nhanh. Nó kiểm tra một chuỗi duy nhất trong đối tượng options.
 
-**Fallback guard: message scanning.** Fork prevention uses two guards: the `querySource` tag set at spawn time (the fast path -- a single string comparison), and a fallback that scans message history for the boilerplate XML tag. The fallback exists because the `querySource` survives autocompact, but in edge cases where it was not properly threaded, the message-scanning fallback catches the recursion. It is a belt-and-suspenders approach where the cost of the check (scanning messages) is trivial compared to the cost of accidental recursive forking (runaway API spend).
+**Biện pháp bảo vệ dự phòng: quét message.** Ngăn chặn fork sử dụng hai biện pháp bảo vệ: thẻ `querySource` được đặt tại thời điểm spawn (đường dẫn nhanh -- so sánh chuỗi đơn), và một dự phòng quét lịch sử message để tìm thẻ XML boilerplate. Biện pháp dự phòng tồn tại vì `querySource` tồn tại qua autocompact, nhưng trong các trường hợp biên nơi nó không được truyền qua đúng cách, biện pháp dự phòng quét message sẽ bắt được đệ quy. Đây là cách tiếp cận đeo-cả-dây-lưng-lẫn-dây-suspender nơi chi phí kiểm tra (quét message) không đáng kể so với chi phí của việc fork đệ quy vô tình (chi phí API bùng nổ).
 
-Why the fallback? Because Claude Code has an autocompact feature that rewrites the message array when context gets too long. Autocompact can rewrite message content but preserves the `querySource` in options. In theory, `querySource` alone is sufficient. In practice, the message-scanning fallback catches edge cases where `querySource` was not properly threaded -- a belt-and-suspenders approach where the cost of the check (scanning messages) is trivial compared to the cost of accidental recursive forking (runaway API spend).
+Tại sao cần biện pháp dự phòng? Vì Claude Code có tính năng autocompact viết lại mảng message khi context quá dài. Autocompact có thể viết lại nội dung message nhưng giữ nguyên `querySource` trong options. Về lý thuyết, chỉ cần `querySource` là đủ. Trong thực tế, biện pháp dự phòng quét message bắt các trường hợp biên nơi `querySource` không được truyền qua đúng cách -- một cách tiếp cận đeo-cả-dây-lưng-lẫn-dây-suspender nơi chi phí kiểm tra (quét message) không đáng kể so với chi phí của việc fork đệ quy vô tình (chi phí API bùng nổ).
 
 ---
 
-## The Sync-to-Async Transition
+## Chuyển Đổi Từ Đồng Bộ Sang Bất Đồng Bộ
 
-A fork child starts running in the foreground: its messages stream to the parent's terminal, and the parent blocks waiting for completion. But what if the child is taking too long? Claude Code allows mid-execution backgrounding -- the user (or an auto-timeout) can push a running foreground agent into the background without losing any work.
+Một fork child bắt đầu chạy ở tiền cảnh (foreground): các message của nó được stream đến terminal của agent cha, và agent cha bị chặn chờ hoàn thành. Nhưng nếu agent con mất quá lâu thì sao? Claude Code cho phép chuyển sang hậu cảnh (background) trong khi đang thực thi -- người dùng (hoặc auto-timeout) có thể đẩy một agent đang chạy ở tiền cảnh vào hậu cảnh mà không mất bất kỳ công việc nào.
 
-The mechanism is surprisingly clean:
+Cơ chế này đáng ngạc nhiên vì sự đơn giản của nó:
 
-1. When a foreground agent is registered via `registerAgentForeground()`, a background signal promise is created.
+1. Khi một foreground agent được đăng ký qua `registerAgentForeground()`, một background signal promise được tạo ra.
 
-2. The parent's sync loop races between the agent's message stream and the background signal:
+2. Vòng lặp đồng bộ của agent cha tranh đua giữa stream message của agent và background signal:
 
 ```
 while (true) {
   const result = await Promise.race([
-    iterator.next(),         // next message from agent
-    backgroundSignal,        // "move to background" trigger
+    iterator.next(),         // message tiếp theo từ agent
+    backgroundSignal,        // tín hiệu "chuyển sang hậu cảnh"
   ])
   if (result === BACKGROUND_SIGNAL) break
-  // ... process message
+  // ... xử lý message
 }
 ```
 
-3. When the background signal fires, the foreground iterator is gracefully terminated via `iterator.return()`. This triggers the generator's `finally` block, which handles cleanup.
+3. Khi background signal kích hoạt, foreground iterator được kết thúc nhẹ nhàng qua `iterator.return()`. Điều này kích hoạt khối `finally` của generator, xử lý việc dọn dẹp.
 
-4. A new `runAgent()` instance is spawned with `isAsync: true`, using the same agent ID and the message history accumulated so far. The agent continues from where it left off, now running in the background.
+4. Một instance `runAgent()` mới được sinh ra với `isAsync: true`, sử dụng cùng agent ID và lịch sử message đã tích lũy cho đến nay. Agent tiếp tục từ nơi nó dừng lại, bây giờ chạy ở hậu cảnh.
 
-5. The original synchronous `call()` returns `{ status: 'async_launched' }`, and the parent continues its conversation.
+5. `call()` đồng bộ gốc trả về `{ status: 'async_launched' }`, và agent cha tiếp tục hội thoại của nó.
 
-No work is lost because the message history is the agent's state. The sidechain transcript on disk has every message the agent has produced. The new async instance replays from this transcript and picks up where the sync instance stopped.
-
----
-
-## Auto-Backgrounding
-
-When the `CLAUDE_AUTO_BACKGROUND_TASKS` environment variable or the `tengu_auto_background_agents` GrowthBook flag is enabled, foreground agents are automatically backgrounded after 120 seconds:
-
-When enabled via environment variable or feature flag, foreground agents are automatically backgrounded after 120 seconds. When disabled, the function returns 0 (no auto-backgrounding).
-
-This is a UX decision with cost implications. A foreground agent blocks the parent terminal -- the user cannot type, cannot issue new instructions, cannot spawn other agents. Two minutes is long enough for the agent to complete most quick tasks synchronously (where the streaming output is useful feedback), but short enough that long-running tasks do not hold the terminal hostage.
-
-Under the fork experiment, the auto-backgrounding question is moot: all fork spawns are forced async from the start. The `run_in_background` parameter is hidden from the schema entirely. Every fork child runs in the background, reports back via a `<task-notification>` when done, and the parent never blocks.
+Không có công việc nào bị mất vì lịch sử message là trạng thái của agent. Bản ghi sidechain trên đĩa có mọi message mà agent đã tạo ra. Instance async mới phát lại từ bản ghi này và tiếp tục từ nơi instance đồng bộ dừng lại.
 
 ---
 
-## When Fork Is NOT Used
+## Tự Động Chuyển Sang Hậu Cảnh
 
-Fork is one of several orchestration modes, and it is deliberately excluded in three cases:
+Khi biến môi trường `CLAUDE_AUTO_BACKGROUND_TASKS` hoặc flag GrowthBook `tengu_auto_background_agents` được bật, các foreground agent tự động được chuyển sang hậu cảnh sau 120 giây:
 
-**Coordinator mode.** Coordinator mode and fork mode are mutually exclusive. A coordinator has a structured delegation model: it maintains a plan, assigns tasks to workers with explicit prompts, and tracks progress. Fork's "inherit everything" approach would undermine this. A forked coordinator would inherit the parent coordinator's system prompt (which says "you are the coordinator, delegate work"), and the child would try to orchestrate instead of execute. The `isForkSubagentEnabled()` function checks `isCoordinatorMode()` first and returns false if active.
+Khi được bật qua biến môi trường hoặc feature flag, các foreground agent tự động được chuyển sang hậu cảnh sau 120 giây. Khi bị tắt, hàm trả về 0 (không tự động chuyển sang hậu cảnh).
 
-**Non-interactive sessions.** SDK and API consumers (`--print` mode, Claude Agent SDK) operate without a terminal. Fork's `permissionMode: 'bubble'` surfaces permission prompts to the parent terminal -- which does not exist in non-interactive mode. Rather than building a separate permission flow, the fork path is simply disabled. SDK consumers use explicit `subagent_type` selection instead.
+Đây là quyết định UX với các tác động về chi phí. Một foreground agent chặn terminal của agent cha -- người dùng không thể gõ, không thể đưa ra chỉ thị mới, không thể sinh ra các agent khác. Hai phút đủ dài để agent hoàn thành hầu hết các tác vụ nhanh chóng một cách đồng bộ (nơi đầu ra streaming là phản hồi hữu ích), nhưng đủ ngắn để các tác vụ chạy lâu không chiếm giữ terminal.
 
-**Explicit subagent_type.** When the model specifies a `subagent_type` (e.g., `"Explore"`, `"Plan"`, `"general-purpose"`), the fork path is not triggered. Fork only fires when `subagent_type` is omitted. This lets the model choose between "I want a specialized agent with its own system prompt and tool set" (explicit type) and "I want a context-inheriting clone of myself to handle this in parallel" (omitted type).
-
----
-
-## The Economics
-
-Consider a concrete scenario. A developer asks Claude Code to refactor a module. The parent agent analyzes the codebase, forms a plan, and dispatches five fork children in parallel: one to update the database schema, one to rewrite the service layer, one to update the router, one to fix the tests, and one to update the types.
-
-At this point in the conversation, the shared context is substantial:
-- System prompt: ~4,000 tokens
-- Tool definitions (40+ tools): ~12,000 tokens
-- Conversation history (analysis + planning): ~30,000 tokens
-- Assistant message with five tool_use blocks: ~2,000 tokens
-- Placeholder tool results: ~500 tokens
-
-Total shared prefix: ~48,500 tokens. Per-child directive: ~200 tokens.
-
-Without fork (five independent agents, each with fresh context and their own system prompt):
-- Each child processes its own system prompt + tools + task prompt
-- No cache sharing (different system prompts, different tool sets)
-- Cost: 5 x full input processing
-
-With fork (byte-identical prefixes):
-- Child 1: 48,700 tokens at full price (cache miss on first request)
-- Children 2-5: 48,500 tokens at 10% price (cache hit) + 200 tokens at full price each
-- Effective cost for children 2-5: ~4,850 + 200 = ~5,050 tokens equivalent each
-
-The savings scale with context size and child count. For a warm session with 100K tokens of history spawning 8 parallel forks, the cache savings can exceed 90% of what the input tokens would have cost without sharing.
-
-This is why every design decision in the fork system -- the threading instead of recomputation, the exact tool passthrough, the placeholder results, even keeping the Agent tool in the child's pool despite it being forbidden -- optimizes for one thing: byte-identical prefixes. Each decision trades a small amount of elegance or safety for a measurable reduction in API cost.
+Trong thử nghiệm fork, câu hỏi về tự động chuyển sang hậu cảnh không còn liên quan: tất cả các fork spawn đều bị buộc là async ngay từ đầu. Tham số `run_in_background` bị ẩn hoàn toàn khỏi schema. Mỗi fork child chạy ở hậu cảnh, báo cáo lại qua `<task-notification>` khi hoàn thành, và agent cha không bao giờ bị chặn.
 
 ---
 
-## Design Tensions
+## Khi Nào Fork KHÔNG Được Sử Dụng
 
-The fork system makes explicit trade-offs that are worth understanding:
+Fork là một trong nhiều chế độ điều phối, và nó bị loại trừ có chủ đích trong ba trường hợp:
 
-**Isolation vs. cache efficiency.** Fork children inherit everything, including conversation history that may be irrelevant to their task. A child rewriting tests does not need the 15 messages where the parent discussed database schema design. But including those messages is what makes the prefix identical. Stripping irrelevant history would save context window space at the cost of busting the cache. The design bet is that cache savings outweigh the context overhead.
+**Chế độ Coordinator.** Chế độ coordinator và chế độ fork loại trừ lẫn nhau. Một coordinator có mô hình phân công có cấu trúc: nó duy trì một kế hoạch, phân công tác vụ cho các worker với prompt rõ ràng, và theo dõi tiến trình. Cách tiếp cận "kế thừa mọi thứ" của fork sẽ phá hoại điều này. Một coordinator được fork sẽ kế thừa system prompt của coordinator cha (nói rằng "mày là coordinator, hãy phân công công việc"), và agent con sẽ cố gắng điều phối thay vì thực thi. Hàm `isForkSubagentEnabled()` kiểm tra `isCoordinatorMode()` trước và trả về false nếu đang hoạt động.
 
-**Safety vs. cache efficiency.** The Agent tool stays in the fork child's tool pool even though the child must not use it. Removing it would be safer (the child cannot even attempt to fork), but would change the tool array serialization. The boilerplate tag and recursive fork guards are the compensating controls -- runtime prevention instead of static removal.
+**Các phiên không tương tác.** Người dùng SDK và API (`--print` mode, Claude Agent SDK) hoạt động không có terminal. `permissionMode: 'bubble'` của fork đưa các prompt permission lên terminal của agent cha -- không tồn tại trong chế độ không tương tác. Thay vì xây dựng một luồng permission riêng biệt, đường dẫn fork đơn giản là bị tắt. Người dùng SDK sử dụng lựa chọn `subagent_type` rõ ràng thay thế.
 
-**Simplicity vs. cache efficiency.** The placeholder tool results are a lie. The child sees `'Fork started -- processing in background'` for every tool_use block in the parent's assistant message, regardless of what those tool calls actually did. This is fine because the child's directive tells it what to do -- it does not need accurate tool results from the parent's dispatching turn. But it means the child's conversation history is technically incoherent. The placeholder is chosen for brevity and uniformity, not accuracy.
-
-Each of these trade-offs reflects the same priority: when you are paying per-token for API calls at scale, byte-identical prefixes are worth contorting the architecture around.
+**subagent_type rõ ràng.** Khi model chỉ định một `subagent_type` (ví dụ: `"Explore"`, `"Plan"`, `"general-purpose"`), đường dẫn fork không được kích hoạt. Fork chỉ kích hoạt khi `subagent_type` bị bỏ qua. Điều này cho phép model lựa chọn giữa "tôi muốn một agent chuyên biệt với system prompt và tool set riêng" (type rõ ràng) và "tôi muốn một bản sao kế thừa context của chính tôi để xử lý điều này song song" (type bị bỏ qua).
 
 ---
 
-## Apply This: Designing for Prompt Cache Efficiency
+## Kinh Tế Học
 
-The fork agent pattern generalizes beyond Claude Code. Any system that dispatches multiple parallel LLM calls from the same context can benefit from cache-aware request construction. The principles:
+Hãy xem xét một kịch bản cụ thể. Một developer yêu cầu Claude Code refactor một module. Agent cha phân tích codebase, lập kế hoạch, và gửi năm fork child song song: một để cập nhật database schema, một để viết lại service layer, một để cập nhật router, một để sửa các test, và một để cập nhật các type.
 
-**1. Thread rendered prompts, do not recompute.** If your system prompt includes any dynamic content -- feature flags, timestamps, user preferences, A/B test variants -- capture the rendered result and pass it to children by value. Recomputing risks divergence.
+Tại thời điểm này trong hội thoại, context chung là đáng kể:
+- System prompt: ~4.000 token
+- Định nghĩa tool (40+ tool): ~12.000 token
+- Lịch sử hội thoại (phân tích + lập kế hoạch): ~30.000 token
+- Thông điệp assistant với năm khối tool_use: ~2.000 token
+- Kết quả tool placeholder: ~500 token
 
-**2. Freeze the tool array.** If your children need different tool sets, you are giving up cache sharing on the tools block. Consider keeping the full tool set and using runtime guards (like the fork boilerplate's "do not use Agent") instead of compile-time removal.
+Tổng tiền tố chung: ~48.500 token. Chỉ thị cho mỗi agent con: ~200 token.
 
-**3. Maximize the shared prefix, minimize the per-child suffix.** Structure your message array so that everything shared comes first and per-child content is appended at the end. Interleaving shared and per-child content fragments the cache boundary.
+Không dùng fork (năm agent độc lập, mỗi agent có context mới và system prompt riêng):
+- Mỗi agent con xử lý system prompt riêng + tool + task prompt
+- Không có chia sẻ cache (system prompt khác nhau, tool set khác nhau)
+- Chi phí: 5 x xử lý input đầy đủ
 
-**4. Use constant placeholders for variable content.** When the message structure requires responses to previous tool calls, use identical placeholder strings across all children rather than actual (divergent) results.
+Dùng fork (tiền tố giống nhau byte-chính-xác):
+- Agent con 1: 48.700 token với giá đầy đủ (cache miss trong request đầu tiên)
+- Agent con 2-5: 48.500 token với giá 10% (cache hit) + 200 token với giá đầy đủ mỗi agent
+- Chi phí hiệu quả cho agent con 2-5: ~4.850 + 200 = ~5.050 token tương đương mỗi agent
 
-**5. Measure the break-even.** Cache sharing has overhead: larger context windows per child (they carry irrelevant history), runtime guards instead of static safety, architectural complexity. Calculate whether your parallelism pattern (how many children, how large the shared prefix) actually saves money after accounting for the extra context tokens.
+Khoản tiết kiệm tăng lên theo kích thước context và số lượng agent con. Đối với một phiên warm có 100K token lịch sử sinh ra 8 fork song song, khoản tiết kiệm cache có thể vượt quá 90% những gì các input token sẽ tiêu tốn mà không có chia sẻ.
 
-The fork agent system is, at its core, a prompt cache exploitation engine. It answers a question that every multi-agent system builder eventually faces: when the cache gives you a 90% discount on repeated prefixes, how far will you restructure your architecture to claim that discount? Claude Code's answer is: very far.
+Đây là lý do tại sao mọi quyết định thiết kế trong hệ thống fork -- truyền qua thay vì tính toán lại, passthrough tool chính xác, kết quả placeholder, thậm chí giữ tool Agent trong pool của agent con mặc dù nó bị cấm -- đều tối ưu hóa cho một điều: tiền tố giống nhau byte-chính-xác. Mỗi quyết định đánh đổi một chút tao nhã hay an toàn để đổi lấy mức giảm chi phí API có thể đo lường được.
+
+---
+
+## Những Căng Thẳng Thiết Kế
+
+Hệ thống fork thực hiện các đánh đổi rõ ràng đáng để hiểu:
+
+**Cô lập vs. hiệu quả cache.** Fork child kế thừa mọi thứ, bao gồm lịch sử hội thoại có thể không liên quan đến tác vụ của chúng. Một agent con viết lại các test không cần 15 message nơi agent cha thảo luận về thiết kế database schema. Nhưng việc bao gồm các message đó là điều làm cho tiền tố giống hệt nhau. Việc loại bỏ lịch sử không liên quan sẽ tiết kiệm không gian cửa sổ context với cái giá là phá vỡ cache. Cược thiết kế là khoản tiết kiệm cache vượt trội hơn chi phí context thừa.
+
+**An toàn vs. hiệu quả cache.** Tool Agent ở lại trong pool tool của fork child ngay cả khi agent con không được sử dụng nó. Việc xóa nó sẽ an toàn hơn (agent con thậm chí không thể cố gắng fork), nhưng sẽ thay đổi serialization mảng tool. Thẻ boilerplate và các biện pháp bảo vệ fork đệ quy là các biện pháp kiểm soát bù trừ -- ngăn chặn runtime thay vì loại bỏ tĩnh.
+
+**Đơn giản vs. hiệu quả cache.** Các kết quả tool placeholder là một lời nói dối. Agent con thấy `'Fork started -- processing in background'` cho mọi khối tool_use trong thông điệp assistant của agent cha, bất kể những lời gọi tool đó thực sự làm gì. Điều này không sao vì chỉ thị của agent con cho nó biết phải làm gì -- nó không cần kết quả tool chính xác từ lượt dispatch của agent cha. Nhưng nó có nghĩa là lịch sử hội thoại của agent con về mặt kỹ thuật là không nhất quán. Placeholder được chọn vì tính ngắn gọn và đồng nhất, không phải độ chính xác.
+
+Mỗi đánh đổi này phản ánh cùng một ưu tiên: khi bạn trả tiền theo từng token cho các API call ở quy mô lớn, các tiền tố giống nhau byte-chính-xác đáng để bóp méo kiến trúc xung quanh.
+
+---
+
+## Áp Dụng: Thiết Kế Cho Hiệu Quả Prompt Cache
+
+Mẫu fork agent có thể tổng quát hóa ra ngoài Claude Code. Bất kỳ hệ thống nào dispatch nhiều lời gọi LLM song song từ cùng một context đều có thể hưởng lợi từ việc xây dựng request có nhận thức về cache. Các nguyên tắc:
+
+**1. Truyền qua prompt đã render, không tính toán lại.** Nếu system prompt của bạn bao gồm bất kỳ nội dung động nào -- feature flag, timestamp, user preference, A/B test variant -- hãy nắm lấy kết quả đã render và truyền nó cho các agent con theo giá trị. Việc tính toán lại có nguy cơ phân kỳ.
+
+**2. Đóng băng mảng tool.** Nếu các agent con của bạn cần các tool set khác nhau, bạn đang từ bỏ chia sẻ cache trên khối tool. Hãy xem xét việc giữ nguyên toàn bộ tool set và sử dụng các biện pháp bảo vệ runtime (như boilerplate fork's "không sử dụng Agent") thay vì loại bỏ tại compile-time.
+
+**3. Tối đa hóa tiền tố chung, tối thiểu hóa hậu tố riêng của từng agent con.** Cấu trúc mảng message của bạn sao cho mọi thứ chung đến trước và nội dung riêng của từng agent con được nối vào cuối. Việc xen kẽ nội dung chung và nội dung riêng sẽ phân mảnh ranh giới cache.
+
+**4. Sử dụng placeholder hằng số cho nội dung biến thiên.** Khi cấu trúc message yêu cầu phản hồi cho các lời gọi tool trước đó, hãy sử dụng các chuỗi placeholder giống hệt nhau trên tất cả agent con thay vì kết quả thực tế (phân kỳ).
+
+**5. Đo điểm hòa vốn.** Chia sẻ cache có chi phí phụ: cửa sổ context lớn hơn cho mỗi agent con (chúng mang theo lịch sử không liên quan), các biện pháp bảo vệ runtime thay vì an toàn tĩnh, độ phức tạp kiến trúc. Hãy tính toán xem mẫu song song của bạn (bao nhiêu agent con, tiền tố chung lớn đến đâu) có thực sự tiết kiệm tiền sau khi tính đến các token context thừa hay không.
+
+Hệ thống fork agent, về cơ bản, là một công cụ khai thác prompt cache. Nó trả lời một câu hỏi mà mọi người xây dựng hệ thống multi-agent cuối cùng đều phải đối mặt: khi cache cho bạn giảm giá 90% trên các tiền tố lặp lại, bạn sẽ cấu trúc lại kiến trúc của mình đến mức nào để nhận được khoản giảm giá đó? Câu trả lời của Claude Code là: rất nhiều.

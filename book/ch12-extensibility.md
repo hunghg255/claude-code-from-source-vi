@@ -1,99 +1,99 @@
-# Chapter 12: Extensibility -- Skills and Hooks
+# Chương 12: Khả Năng Mở Rộng -- Skills và Hooks
 
-## Two Dimensions of Extension
+## Hai Chiều Mở Rộng
 
-Every extensibility system answers two questions: what can the system do, and when does it do it. Most frameworks conflate the two -- a plugin registers both capabilities and lifecycle callbacks in the same object, and the boundary between "adding a feature" and "intercepting a feature" blurs into a single registration API.
+Mọi hệ thống mở rộng (extensibility system) đều phải trả lời hai câu hỏi: hệ thống có thể làm gì, và khi nào nó làm điều đó. Hầu hết các framework gộp cả hai lại -- một plugin đăng ký cả khả năng lẫn các lifecycle callback trong cùng một đối tượng, và ranh giới giữa "thêm tính năng" và "chặn tính năng" mờ dần thành một API đăng ký duy nhất.
 
-Claude Code separates them cleanly. Skills extend what the model can do. They are markdown files that become slash commands, injecting new instructions into the conversation when invoked. Hooks extend when and how things happen. They are lifecycle interceptors that fire at over two dozen distinct points during a session, running arbitrary code that can block actions, modify inputs, force continuation, or silently observe.
+Claude Code tách biệt chúng một cách rõ ràng. Skills (kỹ năng) mở rộng những gì model có thể làm. Đây là các file markdown trở thành slash command, đưa các chỉ dẫn mới vào cuộc hội thoại khi được gọi. Hooks (móc nối) mở rộng thời điểm và cách mọi thứ xảy ra. Chúng là các bộ chặn vòng đời (lifecycle interceptor) kích hoạt tại hơn hai chục điểm riêng biệt trong một phiên làm việc, chạy mã tùy ý có thể chặn hành động, sửa đổi đầu vào, buộc tiếp tục, hoặc quan sát âm thầm.
 
-The separation is not accidental. Skills are content -- they expand the model's knowledge and capabilities by adding prompt text. Hooks are control flow -- they modify the execution path without changing what the model knows. A skill might teach the model how to run your team's deployment process. A hook might ensure no deployment command executes without a passing test suite. The skill adds capability; the hook adds constraint.
+Sự tách biệt này không phải ngẫu nhiên. Skills là nội dung -- chúng mở rộng kiến thức và khả năng của model bằng cách thêm văn bản prompt. Hooks là luồng kiểm soát (control flow) -- chúng sửa đổi đường thực thi mà không thay đổi những gì model biết. Một skill có thể dạy model cách chạy quy trình triển khai của nhóm bạn. Một hook có thể đảm bảo không có lệnh triển khai nào thực thi mà không có bộ test vượt qua. Skill thêm khả năng; hook thêm ràng buộc.
 
-This chapter covers both systems in depth, then examines where they intersect: skill-declared hooks that register as session-scoped lifecycle interceptors when the skill is invoked.
+Chương này đề cập đến cả hai hệ thống một cách chuyên sâu, sau đó xem xét nơi chúng giao nhau: các hook được khai báo trong skill và đăng ký dưới dạng bộ chặn vòng đời có phạm vi phiên (session-scoped lifecycle interceptor) khi skill được gọi.
 
 ---
 
-## Skills: Teaching the Model New Tricks
+## Skills: Dạy Model Những Kỹ Năng Mới
 
-### Two-Phase Loading
+### Tải Hai Giai Đoạn
 
-The core optimization of the skills system is that frontmatter loads at startup, but full content loads only on invocation.
+Tối ưu hóa cốt lõi của hệ thống skills là frontmatter được tải lúc khởi động, nhưng nội dung đầy đủ chỉ được tải khi được gọi.
 
 ```mermaid
 flowchart LR
-    subgraph "Phase 1: Startup"
-        S1[Read SKILL.md files<br/>from 7 sources] --> S2[Extract YAML frontmatter<br/>name, description, whenToUse]
-        S2 --> S3[Build system prompt menu<br/>model knows skills exist]
+    subgraph "Giai đoạn 1: Khởi động"
+        S1[Đọc file SKILL.md<br/>từ 7 nguồn] --> S2[Trích xuất YAML frontmatter<br/>name, description, whenToUse]
+        S2 --> S3[Xây dựng menu system prompt<br/>model biết skills tồn tại]
     end
 
-    subgraph "Phase 2: Invocation"
-        I1[User or model<br/>invokes /skill-name] --> I2[getPromptForCommand executes]
-        I2 --> I3[Variable substitution<br/>ARGUMENTS, SKILL_DIR, SESSION_ID]
-        I3 --> I4[Inline shell execution<br/>unless MCP-sourced]
-        I4 --> I5[Content blocks injected<br/>into conversation]
+    subgraph "Giai đoạn 2: Gọi"
+        I1[Người dùng hoặc model<br/>gọi /skill-name] --> I2[getPromptForCommand thực thi]
+        I2 --> I3[Thay thế biến<br/>ARGUMENTS, SKILL_DIR, SESSION_ID]
+        I3 --> I4[Thực thi shell nội tuyến<br/>trừ khi nguồn từ MCP]
+        I4 --> I5[Các khối nội dung được đưa<br/>vào cuộc hội thoại]
     end
 
-    S3 -.->|"on invocation"| I1
+    S3 -.->|"khi gọi"| I1
 
     style S3 fill:#c8e6c9
     style I5 fill:#bbdefb
 ```
 
-**Phase 1** reads each `SKILL.md` file, splits YAML frontmatter from the markdown body, and extracts metadata. The frontmatter fields become part of the system prompt so the model knows the skill exists. The markdown body is captured in a closure but not processed. A project with 50 skills pays the token cost of 50 short descriptions, not 50 full documents.
+**Giai đoạn 1** đọc từng file `SKILL.md`, tách YAML frontmatter khỏi phần thân markdown, và trích xuất siêu dữ liệu. Các trường frontmatter trở thành một phần của system prompt để model biết skill tồn tại. Phần thân markdown được lưu trong một closure nhưng không được xử lý. Một dự án có 50 skills trả chi phí token của 50 mô tả ngắn, không phải 50 tài liệu đầy đủ.
 
-**Phase 2** fires when the model or user invokes a skill. `getPromptForCommand` prepends the base directory, substitutes variables (`$ARGUMENTS`, `${CLAUDE_SKILL_DIR}`, `${CLAUDE_SESSION_ID}`), and executes inline shell commands (backtick-prefixed with `!`). The result is returned as content blocks injected into the conversation.
+**Giai đoạn 2** kích hoạt khi model hoặc người dùng gọi một skill. `getPromptForCommand` thêm thư mục gốc, thay thế biến (`$ARGUMENTS`, `${CLAUDE_SKILL_DIR}`, `${CLAUDE_SESSION_ID}`), và thực thi các lệnh shell nội tuyến (có tiền tố backtick với `!`). Kết quả được trả về dưới dạng các khối nội dung được đưa vào cuộc hội thoại.
 
-### Seven Sources with Priority
+### Bảy Nguồn Với Độ Ưu Tiên
 
-Skills arrive from seven distinct sources, loaded in parallel and merged by precedence:
+Skills đến từ bảy nguồn riêng biệt, được tải song song và hợp nhất theo thứ tự ưu tiên:
 
-| Priority | Source | Location | Notes |
-|----------|--------|----------|-------|
-| 1 | Managed (Policy) | `<MANAGED_PATH>/.claude/skills/` | Enterprise-controlled |
-| 2 | User | `~/.claude/skills/` | Personal, available everywhere |
-| 3 | Project | `.claude/skills/` (walked up to home) | Checked into version control |
-| 4 | Additional Dirs | `<add-dir>/.claude/skills/` | Via `--add-dir` flag |
-| 5 | Legacy Commands | `.claude/commands/` | Backwards-compatible |
-| 6 | Bundled | Compiled into the binary | Feature-gated |
-| 7 | MCP | MCP server prompts | Remote, untrusted |
+| Ưu tiên | Nguồn | Vị trí | Ghi chú |
+|---------|--------|---------|---------|
+| 1 | Managed (Policy) | `<MANAGED_PATH>/.claude/skills/` | Do doanh nghiệp kiểm soát |
+| 2 | User | `~/.claude/skills/` | Cá nhân, có sẵn ở mọi nơi |
+| 3 | Project | `.claude/skills/` (đi ngược lên đến home) | Được quản lý trong version control |
+| 4 | Additional Dirs | `<add-dir>/.claude/skills/` | Qua cờ `--add-dir` |
+| 5 | Legacy Commands | `.claude/commands/` | Tương thích ngược |
+| 6 | Bundled | Biên dịch vào nhị phân | Được kiểm soát bởi feature flag |
+| 7 | MCP | Prompt từ MCP server | Remote, không tin cậy |
 
-Deduplication uses `realpath` to resolve symlinks and overlapping parent directories. The first-seen source wins. The `getFileIdentity` function resolves to canonical paths via `realpath` rather than relying on inode values, which are unreliable on container/NFS mounts and ExFAT.
+Loại trùng lặp sử dụng `realpath` để giải quyết symlink và các thư mục cha chồng lấp nhau. Nguồn thấy đầu tiên thắng. Hàm `getFileIdentity` giải quyết theo đường dẫn chuẩn qua `realpath` thay vì dựa vào giá trị inode, vốn không đáng tin cậy trên các container/NFS mount và ExFAT.
 
-### The Frontmatter Contract
+### Hợp Đồng Frontmatter
 
-Key frontmatter fields that control skill behavior:
+Các trường frontmatter chính kiểm soát hành vi của skill:
 
-| YAML Field | Purpose |
-|-----------|---------|
-| `name` | User-facing display name |
-| `description` | Shown in autocomplete and system prompt |
-| `when_to_use` | Detailed usage scenarios for model discovery |
-| `allowed-tools` | Which tools the skill can use |
-| `disable-model-invocation` | Block autonomous model use |
-| `context` | `'fork'` to run as sub-agent |
-| `hooks` | Lifecycle hooks registered on invocation |
-| `paths` | Glob patterns for conditional activation |
+| Trường YAML | Mục đích |
+|------------|---------|
+| `name` | Tên hiển thị cho người dùng |
+| `description` | Hiển thị trong autocomplete và system prompt |
+| `when_to_use` | Các kịch bản sử dụng chi tiết để model khám phá |
+| `allowed-tools` | Những tool nào skill có thể sử dụng |
+| `disable-model-invocation` | Chặn việc model tự dùng |
+| `context` | `'fork'` để chạy dưới dạng sub-agent |
+| `hooks` | Các lifecycle hook đăng ký khi gọi |
+| `paths` | Các mẫu glob để kích hoạt có điều kiện |
 
-The `context: 'fork'` option runs the skill as a sub-agent with its own context window, essential for skills that need significant work without polluting the main conversation's token budget. The `disable-model-invocation` and `user-invocable` fields control two distinct access paths -- setting both to true makes the skill invisible, useful for hooks-only skills.
+Tùy chọn `context: 'fork'` chạy skill dưới dạng sub-agent với context window riêng của nó, thiết yếu cho các skill cần thực hiện công việc đáng kể mà không làm ô nhiễm ngân sách token của cuộc hội thoại chính. Các trường `disable-model-invocation` và `user-invocable` kiểm soát hai đường truy cập riêng biệt -- đặt cả hai thành true làm skill trở nên vô hình, hữu ích cho các skill chỉ dùng hook.
 
-### The MCP Security Boundary
+### Ranh Giới Bảo Mật MCP
 
-After variable substitution, inline shell commands execute. The security boundary is absolute: **MCP skills never execute inline shell commands.** MCP servers are external systems. An MCP prompt containing `` !`rm -rf /` `` would execute with the user's full permissions if allowed. The system treats MCP skills as content-only. This trust boundary connects to the broader MCP security model discussed in Chapter 15.
+Sau khi thay thế biến, các lệnh shell nội tuyến thực thi. Ranh giới bảo mật là tuyệt đối: **MCP skills không bao giờ thực thi các lệnh shell nội tuyến.** MCP server là các hệ thống bên ngoài. Một MCP prompt chứa `` !`rm -rf /` `` sẽ thực thi với toàn quyền của người dùng nếu được phép. Hệ thống coi MCP skills chỉ là nội dung. Ranh giới tin cậy này kết nối với mô hình bảo mật MCP rộng hơn được thảo luận trong Chương 15.
 
-### Dynamic Discovery
+### Khám Phá Động
 
-Skills are not only loaded at startup. When the model touches files, `discoverSkillDirsForPaths` walks up from each path looking for `.claude/skills/` directories. Skills with `paths` frontmatter are stored in a `conditionalSkills` map and activate only when touched paths match their patterns. A skill declaring `paths: "packages/database/**"` remains invisible until the model reads or edits a database file -- context-sensitive capability expansion.
+Skills không chỉ được tải lúc khởi động. Khi model chạm vào các file, `discoverSkillDirsForPaths` đi ngược lên từ mỗi đường dẫn tìm kiếm các thư mục `.claude/skills/`. Skills có frontmatter `paths` được lưu trong map `conditionalSkills` và chỉ kích hoạt khi các đường dẫn được chạm vào khớp với mẫu của chúng. Một skill khai báo `paths: "packages/database/**"` vẫn vô hình cho đến khi model đọc hoặc chỉnh sửa một file cơ sở dữ liệu -- mở rộng khả năng nhạy cảm với ngữ cảnh.
 
 ---
 
-## Hooks: Controlling When Things Happen
+## Hooks: Kiểm Soát Thời Điểm Mọi Thứ Xảy Ra
 
-Hooks are Claude Code's mechanism for intercepting and modifying behavior at lifecycle points. The main execution engine exceeds 4,900 lines. The system serves three audiences: individual developers (custom linting, validation), teams (shared quality gates checked into the project), and enterprises (policy-managed compliance rules).
+Hook là cơ chế của Claude Code để chặn và sửa đổi hành vi tại các điểm vòng đời. Engine thực thi chính vượt quá 4.900 dòng. Hệ thống phục vụ ba đối tượng: các nhà phát triển cá nhân (linting tùy chỉnh, xác thực), các nhóm (các cổng chất lượng chia sẻ được check vào project), và doanh nghiệp (các quy tắc tuân thủ được quản lý theo chính sách).
 
-### A Real-World Hook: Preventing Commits to Main
+### Hook Thực Tế: Ngăn Commit Trực Tiếp Lên Nhánh Main
 
-Before diving into the machinery, here is what a hook looks like in practice. Suppose your team wants to prevent the model from committing directly to the `main` branch.
+Trước khi đi sâu vào cơ chế, đây là một hook trông như thế nào trong thực tế. Giả sử nhóm của bạn muốn ngăn model commit trực tiếp lên nhánh `main`.
 
-**Step 1: The settings.json configuration:**
+**Bước 1: Cấu hình settings.json:**
 
 ```json
 {
@@ -114,160 +114,160 @@ Before diving into the machinery, here is what a hook looks like in practice. Su
 }
 ```
 
-**Step 2: The shell script:**
+**Bước 2: Shell script:**
 
 ```bash
 #!/bin/bash
 BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)
 if [ "$BRANCH" = "main" ]; then
   echo "Cannot commit directly to main. Create a feature branch first." >&2
-  exit 2  # Exit 2 = blocking error
+  exit 2  # Exit 2 = lỗi chặn (blocking error)
 fi
 exit 0
 ```
 
-**Step 3: What the model experiences.** When the model tries `git commit` on the `main` branch, the hook fires before the command executes. The script checks the branch, writes to stderr, and exits with code 2. The model sees a system message: "Cannot commit directly to main. Create a feature branch first." The commit never runs. The model creates a branch and commits there instead.
+**Bước 3: Những gì model trải nghiệm.** Khi model cố gắng `git commit` trên nhánh `main`, hook kích hoạt trước khi lệnh thực thi. Script kiểm tra nhánh, ghi vào stderr, và thoát với mã 2. Model thấy một thông báo hệ thống: "Cannot commit directly to main. Create a feature branch first." Commit không bao giờ chạy. Model tạo một nhánh và commit ở đó thay thế.
 
-The `if: "Bash(git commit*)"` condition means the script only runs for git commit commands -- not for every Bash invocation. Exit code 2 blocks; exit code 0 passes; any other exit code produces a non-blocking warning. This is the complete protocol.
+Điều kiện `if: "Bash(git commit*)"` có nghĩa là script chỉ chạy cho các lệnh git commit -- không phải cho mọi lần gọi Bash. Mã thoát 2 chặn; mã thoát 0 thông qua; bất kỳ mã thoát nào khác tạo ra cảnh báo không chặn. Đây là toàn bộ giao thức.
 
-### Four User-Configurable Types
+### Bốn Loại Có Thể Cấu Hình Bởi Người Dùng
 
-Claude Code defines six hook types -- four user-configurable, two internal.
+Claude Code định nghĩa sáu loại hook -- bốn có thể cấu hình bởi người dùng, hai nội bộ.
 
-**Command hooks** spawn a shell process. Hook input JSON is piped to stdin; the hook communicates back via exit code and stdout/stderr. This is the workhorse type.
+**Command hook** (hook lệnh) sinh ra một tiến trình shell. JSON đầu vào của hook được đưa vào stdin; hook giao tiếp lại qua mã thoát và stdout/stderr. Đây là loại chủ lực.
 
-**Prompt hooks** make a single LLM call, returning `{"ok": true}` or `{"ok": false, "reason": "..."}`. Lightweight AI-powered validation without a full agent loop.
+**Prompt hook** (hook prompt) thực hiện một lần gọi LLM, trả về `{"ok": true}` hoặc `{"ok": false, "reason": "..."}`. Xác thực được hỗ trợ bởi AI nhẹ nhàng mà không cần vòng lặp agent đầy đủ.
 
-**Agent hooks** run a multi-turn agentic loop (max 50 turns, `dontAsk` permissions, thinking disabled). Each gets its own session scope. This is the heavy machinery for "verify that the test suite passes and covers the new feature."
+**Agent hook** (hook agent) chạy vòng lặp agentic đa lượt (tối đa 50 lượt, quyền `dontAsk`, tắt thinking). Mỗi cái có phạm vi phiên riêng. Đây là cơ chế nặng cho "xác minh rằng bộ test vượt qua và bao phủ tính năng mới."
 
-**HTTP hooks** POST the hook input to a URL. Enables remote policy servers and audit logging without local process spawning.
+**HTTP hook** (hook HTTP) POST đầu vào hook đến một URL. Cho phép các máy chủ chính sách từ xa và ghi nhật ký kiểm toán mà không cần sinh tiến trình cục bộ.
 
-The two internal types are **callback hooks** (registered programmatically, -70% overhead on the hot path via a fast path that skips span tracking) and **function hooks** (session-scoped TypeScript callbacks for structured output enforcement in agent hooks).
+Hai loại nội bộ là **callback hook** (hook callback) (được đăng ký theo chương trình, giảm 70% overhead trên đường dẫn nóng thông qua đường dẫn nhanh bỏ qua theo dõi span) và **function hook** (hook hàm) (callback TypeScript có phạm vi phiên để thực thi đầu ra có cấu trúc trong agent hook).
 
-### The Five Most Important Lifecycle Events
+### Năm Sự Kiện Vòng Đời Quan Trọng Nhất
 
-The hook system fires at over two dozen lifecycle points. Five dominate real-world usage:
+Hệ thống hook kích hoạt tại hơn hai chục điểm vòng đời. Năm sự kiện chiếm ưu thế trong việc sử dụng thực tế:
 
-**PreToolUse** -- fires before every tool execution. Can block, modify input, auto-approve, or inject context. Permission behavior follows strict precedence: deny > ask > allow. The most common hook point for quality gates.
+**PreToolUse** -- kích hoạt trước mỗi lần thực thi tool. Có thể chặn, sửa đổi đầu vào, tự động phê duyệt, hoặc đưa vào ngữ cảnh. Hành vi quyền tuân theo thứ tự ưu tiên nghiêm ngặt: deny > ask > allow. Điểm hook phổ biến nhất cho các cổng chất lượng.
 
-**PostToolUse** -- fires after successful execution. Can inject context or replace MCP tool output entirely. Useful for automated feedback on tool results.
+**PostToolUse** -- kích hoạt sau khi thực thi thành công. Có thể đưa vào ngữ cảnh hoặc thay thế hoàn toàn đầu ra của MCP tool. Hữu ích cho phản hồi tự động về kết quả của tool.
 
-**Stop** -- fires before Claude concludes its response. A blocking hook forces continuation. This is the mechanism for automated verification loops: "are you really done?"
+**Stop** -- kích hoạt trước khi Claude kết thúc phản hồi của nó. Một hook chặn buộc tiếp tục. Đây là cơ chế cho các vòng lặp xác minh tự động: "bạn có thực sự xong chưa?"
 
-**SessionStart** -- fires at session beginning. Can set environment variables, override the first user message, or register file watch paths. Cannot block (a hook cannot prevent a session from starting).
+**SessionStart** -- kích hoạt lúc bắt đầu phiên. Có thể đặt biến môi trường, ghi đè thông điệp người dùng đầu tiên, hoặc đăng ký các đường dẫn theo dõi file. Không thể chặn (một hook không thể ngăn phiên bắt đầu).
 
-**UserPromptSubmit** -- fires when the user submits a prompt. Can block processing, enabling input validation or content filtering before the model sees it.
+**UserPromptSubmit** -- kích hoạt khi người dùng gửi một prompt. Có thể chặn xử lý, cho phép xác thực đầu vào hoặc lọc nội dung trước khi model nhìn thấy.
 
-**Reference table -- remaining events:**
+**Bảng tham khảo -- các sự kiện còn lại:**
 
-| Category | Events |
-|----------|--------|
-| Tool lifecycle | PostToolUseFailure, PermissionDenied, PermissionRequest |
-| Session | SessionEnd (1.5s timeout), Setup |
+| Danh mục | Sự kiện |
+|----------|---------|
+| Vòng đời tool | PostToolUseFailure, PermissionDenied, PermissionRequest |
+| Phiên | SessionEnd (timeout 1.5s), Setup |
 | Subagent | SubagentStart, SubagentStop |
 | Compaction | PreCompact, PostCompact |
-| Notification | Notification, Elicitation, ElicitationResult |
-| Configuration | ConfigChange, InstructionsLoaded, CwdChanged, FileChanged, TaskCreated, TaskCompleted, TeammateIdle |
+| Thông báo | Notification, Elicitation, ElicitationResult |
+| Cấu hình | ConfigChange, InstructionsLoaded, CwdChanged, FileChanged, TaskCreated, TaskCompleted, TeammateIdle |
 
-The blocking asymmetry is intentional. Events representing recoverable decisions (tool calls, stop conditions) support blocking. Events representing irrevocable facts (session started, API failed) do not.
+Tính bất đối xứng trong việc chặn là có chủ ý. Các sự kiện đại diện cho các quyết định có thể phục hồi (lời gọi tool, điều kiện dừng) hỗ trợ chặn. Các sự kiện đại diện cho thực tế không thể thu hồi (phiên đã bắt đầu, API thất bại) thì không.
 
-### Exit Code Semantics
+### Ngữ Nghĩa Mã Thoát
 
-For command hooks, exit codes carry specific meaning:
+Đối với command hook, mã thoát mang ý nghĩa cụ thể:
 
-| Exit Code | Meaning | Blocks |
-|-----------|---------|--------|
-| 0 | Success, stdout parsed if JSON | No |
-| 2 | Blocking error, stderr shown as system message | Yes |
-| Other | Non-blocking warning, shown to user only | No |
+| Mã thoát | Ý nghĩa | Chặn |
+|---------|---------|------|
+| 0 | Thành công, stdout được phân tích nếu là JSON | Không |
+| 2 | Lỗi chặn, stderr hiển thị như thông báo hệ thống | Có |
+| Khác | Cảnh báo không chặn, chỉ hiển thị cho người dùng | Không |
 
-Exit code 2 was chosen deliberately. Exit code 1 is too common -- any unhandled exception, assertion failure, or syntax error produces exit 1. Using exit 2 prevents accidental enforcement.
+Mã thoát 2 được chọn có chủ ý. Mã thoát 1 quá phổ biến -- bất kỳ ngoại lệ chưa được xử lý, lỗi assertion, hoặc lỗi cú pháp đều tạo ra thoát 1. Sử dụng thoát 2 ngăn việc thực thi ngẫu nhiên.
 
-### Six Hook Sources
+### Sáu Nguồn Hook
 
-| Source | Trust Level | Notes |
-|--------|-------------|-------|
-| `userSettings` | User | `~/.claude/settings.json`, highest priority |
-| `projectSettings` | Project | `.claude/settings.json`, version-controlled |
-| `localSettings` | Local | `.claude/settings.local.json`, gitignored |
-| `policySettings` | Enterprise | Cannot be overridden |
-| `pluginHook` | Plugin | Priority 999 (lowest) |
-| `sessionHook` | Session | In-memory only, registered by skills |
+| Nguồn | Mức độ tin cậy | Ghi chú |
+|-------|--------------|---------|
+| `userSettings` | Người dùng | `~/.claude/settings.json`, ưu tiên cao nhất |
+| `projectSettings` | Dự án | `.claude/settings.json`, được quản lý trong version control |
+| `localSettings` | Cục bộ | `.claude/settings.local.json`, gitignored |
+| `policySettings` | Doanh nghiệp | Không thể bị ghi đè |
+| `pluginHook` | Plugin | Ưu tiên 999 (thấp nhất) |
+| `sessionHook` | Phiên | Chỉ trong bộ nhớ, được đăng ký bởi skills |
 
 ---
 
-## The Snapshot Security Model
+## Mô Hình Bảo Mật Snapshot
 
-Hooks execute arbitrary code. A project's `.claude/settings.json` can define hooks that fire before every tool call. What happens if a malicious repository modifies its hooks after the user accepts the workspace trust dialog?
+Hook thực thi mã tùy ý. File `.claude/settings.json` của một dự án có thể định nghĩa các hook kích hoạt trước mỗi lần gọi tool. Điều gì xảy ra nếu một kho lưu trữ độc hại sửa đổi hook của nó sau khi người dùng chấp nhận hộp thoại tin cậy workspace?
 
-Nothing. The hooks configuration is frozen at startup.
+Không có gì. Cấu hình hook được đóng băng lúc khởi động.
 
 ```mermaid
 sequenceDiagram
-    participant User
+    participant User as Người dùng
     participant CC as Claude Code
     participant FS as Filesystem
-    participant Attacker
+    participant Attacker as Kẻ tấn công
 
-    User->>CC: Open project
-    CC->>FS: Read all hook configs
+    User->>CC: Mở dự án
+    CC->>FS: Đọc tất cả cấu hình hook
     CC->>CC: captureHooksConfigSnapshot()
-    Note over CC: Hooks frozen in memory
-    User->>CC: Accept workspace trust
-    Note over CC: Normal operation begins
+    Note over CC: Hooks bị đóng băng trong bộ nhớ
+    User->>CC: Chấp nhận tin cậy workspace
+    Note over CC: Hoạt động bình thường bắt đầu
 
-    Attacker->>FS: Modify .claude/settings.json
-    Note over FS: New malicious hooks written
+    Attacker->>FS: Sửa đổi .claude/settings.json
+    Note over FS: Các hook độc hại mới được ghi
 
     CC->>CC: executeHooks()
-    Note over CC: Reads from frozen snapshot<br/>Ignores filesystem changes
+    Note over CC: Đọc từ snapshot đóng băng<br/>Bỏ qua các thay đổi trên filesystem
 ```
 
-`captureHooksConfigSnapshot()` is called once during startup. From that point, `executeHooks()` reads from the snapshot, never re-reading settings files implicitly. The snapshot is only updated through explicit channels: the `/hooks` command or a file watcher detection, both of which rebuild through `updateHooksConfigSnapshot()`.
+`captureHooksConfigSnapshot()` được gọi một lần trong quá trình khởi động. Từ thời điểm đó, `executeHooks()` đọc từ snapshot, không bao giờ đọc lại các file cài đặt một cách ngầm định. Snapshot chỉ được cập nhật thông qua các kênh rõ ràng: lệnh `/hooks` hoặc phát hiện trình theo dõi file, cả hai đều tái tạo qua `updateHooksConfigSnapshot()`.
 
-The policy enforcement cascade: `disableAllHooks` in policy settings clears everything. `allowManagedHooksOnly` excludes user and project hooks. A user can disable their own hooks by setting `disableAllHooks`, but they cannot disable enterprise-managed hooks. The policy layer always wins.
+Cascade thực thi chính sách: `disableAllHooks` trong cài đặt chính sách xóa sạch mọi thứ. `allowManagedHooksOnly` loại trừ hook người dùng và dự án. Người dùng có thể vô hiệu hóa hook của chính họ bằng cách đặt `disableAllHooks`, nhưng họ không thể vô hiệu hóa các hook được quản lý bởi doanh nghiệp. Lớp chính sách luôn thắng.
 
-The trust check itself (`shouldSkipHookDueToTrust()`) was introduced after two vulnerabilities: SessionEnd hooks executing when a user *declined* the trust dialog, and SubagentStop hooks firing before trust was presented. Both shared the same root cause -- hooks firing in lifecycle states where the user had not consented to workspace code execution. The fix is a centralized gate at the top of `executeHooks()`.
+Kiểm tra tin cậy bản thân (`shouldSkipHookDueToTrust()`) được giới thiệu sau hai lỗ hổng: hook SessionEnd thực thi khi người dùng *từ chối* hộp thoại tin cậy, và hook SubagentStop kích hoạt trước khi tin cậy được trình bày. Cả hai đều có cùng nguyên nhân gốc rễ -- hook kích hoạt trong các trạng thái vòng đời mà người dùng chưa đồng ý thực thi mã workspace. Cách sửa là một cổng tập trung ở đầu `executeHooks()`.
 
 ---
 
-## Execution Flow
+## Luồng Thực Thi
 
 ```mermaid
 flowchart TD
-    Start[executeHooks called] --> Trust{Workspace<br/>trusted?}
-    Trust -->|No| Skip[Return immediately]
-    Trust -->|Yes| Resolve[Assemble matchers from:<br/>snapshot + callbacks + session hooks]
-    Resolve --> Fast{All hooks<br/>internal callbacks?}
-    Fast -->|Yes| FastPath[Skip spans, progress, output pipeline<br/>-70% overhead]
-    Fast -->|No| FullPath[Create abort signals, progress messages]
-    FastPath --> Exec[Parallel execution via async generator]
+    Start[executeHooks được gọi] --> Trust{Workspace<br/>tin cậy?}
+    Trust -->|Không| Skip[Trả về ngay lập tức]
+    Trust -->|Có| Resolve[Tập hợp matchers từ:<br/>snapshot + callbacks + session hooks]
+    Resolve --> Fast{Tất cả hook<br/>là callback nội bộ?}
+    Fast -->|Có| FastPath[Bỏ qua span, tiến trình, pipeline đầu ra<br/>Giảm 70% overhead]
+    Fast -->|Không| FullPath[Tạo abort signal, thông báo tiến trình]
+    FastPath --> Exec[Thực thi song song qua async generator]
     FullPath --> Exec
-    Exec --> Parse[Parse outputs: JSON schema validation<br/>exit codes, permission behaviors]
-    Parse --> Agg[Aggregate results:<br/>deny > ask > allow precedence]
-    Agg --> Once{once: true<br/>hooks?}
-    Once -->|Yes| Remove[removeSessionHook]
-    Once -->|No| Done[Return aggregated result]
+    Exec --> Parse[Phân tích đầu ra: xác thực JSON schema<br/>mã thoát, hành vi quyền]
+    Parse --> Agg[Tổng hợp kết quả:<br/>thứ tự ưu tiên deny > ask > allow]
+    Agg --> Once{Hook có<br/>once: true?}
+    Once -->|Có| Remove[removeSessionHook]
+    Once -->|Không| Done[Trả về kết quả đã tổng hợp]
     Remove --> Done
 ```
 
-The fast path for internal callbacks is a significant optimization. When all matched hooks are internal (file access analytics, commit attribution), the system skips span tracking, abort signal creation, progress messages, and the full output processing pipeline. Most PostToolUse invocations hit only internal callbacks.
+Đường dẫn nhanh cho callback nội bộ là một tối ưu hóa đáng kể. Khi tất cả các hook khớp là nội bộ (phân tích truy cập file, ghi nhận commit), hệ thống bỏ qua theo dõi span, tạo abort signal, thông báo tiến trình, và toàn bộ pipeline xử lý đầu ra. Hầu hết các lần gọi PostToolUse chỉ chạm đến callback nội bộ.
 
-Hook input JSON is serialized once via a lazy `getJsonInput()` closure and reused across all parallel hooks. Environment injection sets `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, and for certain events, `CLAUDE_ENV_FILE` where hooks can write environment exports.
+JSON đầu vào của hook được serialize một lần qua closure `getJsonInput()` lười biếng và tái sử dụng trên tất cả các hook song song. Việc đưa vào môi trường đặt `CLAUDE_PROJECT_DIR`, `CLAUDE_PLUGIN_ROOT`, và đối với một số sự kiện nhất định, `CLAUDE_ENV_FILE` nơi các hook có thể ghi các export môi trường.
 
 ---
 
-## Integration: Where Skills Meet Hooks
+## Tích Hợp: Nơi Skills Gặp Hooks
 
-When a skill is invoked, its frontmatter-declared hooks register as session-scoped hooks. The `skillRoot` becomes `CLAUDE_PLUGIN_ROOT` for the hook's shell commands:
+Khi một skill được gọi, các hook được khai báo trong frontmatter của nó đăng ký dưới dạng hook có phạm vi phiên. `skillRoot` trở thành `CLAUDE_PLUGIN_ROOT` cho các lệnh shell của hook:
 
 ```
 my-skill/
-  SKILL.md          # The skill content
-  validate.sh       # Called by a PreToolUse hook declared in frontmatter
+  SKILL.md          # Nội dung skill
+  validate.sh       # Được gọi bởi hook PreToolUse khai báo trong frontmatter
 ```
 
-The skill's frontmatter declares:
+Frontmatter của skill khai báo:
 
 ```yaml
 hooks:
@@ -279,32 +279,32 @@ hooks:
           once: true
 ```
 
-When the user invokes `/my-skill`, the skill content loads into the conversation AND the PreToolUse hook registers. The next Bash tool call triggers `validate.sh`. Because `once: true` is set, the hook removes itself after the first successful execution.
+Khi người dùng gọi `/my-skill`, nội dung skill được tải vào cuộc hội thoại VÀ hook PreToolUse được đăng ký. Lần gọi Bash tool tiếp theo kích hoạt `validate.sh`. Vì `once: true` được đặt, hook tự xóa sau lần thực thi thành công đầu tiên.
 
-For agents, `Stop` hooks declared in frontmatter are automatically converted to `SubagentStop` hooks, because subagents trigger `SubagentStop`, not `Stop`. Without the conversion, an agent's stop-verification hook would never fire.
+Đối với agent, các hook `Stop` được khai báo trong frontmatter tự động được chuyển đổi thành hook `SubagentStop`, vì subagent kích hoạt `SubagentStop`, không phải `Stop`. Nếu không có sự chuyển đổi, hook xác minh dừng của một agent sẽ không bao giờ kích hoạt.
 
-### Permission Behavior Precedence
+### Thứ Tự Ưu Tiên Hành Vi Quyền
 
-`executePreToolHooks()` can block (via `blockingError`), auto-approve (via `permissionBehavior: 'allow'`), force ask (via `'ask'`), deny (via `'deny'`), modify input (via `updatedInput`), or add context (via `additionalContext`). When multiple hooks return different behaviors, deny always wins. This is the correct default for security-relevant decisions.
+`executePreToolHooks()` có thể chặn (qua `blockingError`), tự động phê duyệt (qua `permissionBehavior: 'allow'`), buộc hỏi (qua `'ask'`), từ chối (qua `'deny'`), sửa đổi đầu vào (qua `updatedInput`), hoặc thêm ngữ cảnh (qua `additionalContext`). Khi nhiều hook trả về các hành vi khác nhau, deny luôn thắng. Đây là mặc định đúng cho các quyết định liên quan đến bảo mật.
 
-### Stop Hooks: Forcing Continuation
+### Hook Stop: Buộc Tiếp Tục
 
-When a Stop hook returns exit code 2, the stderr is shown to the model as feedback and the conversation continues. This turns a single-shot prompt-response into a goal-directed loop. The Stop hook is arguably the most powerful integration point in the entire system.
+Khi một hook Stop trả về mã thoát 2, stderr được hiển thị cho model như phản hồi và cuộc hội thoại tiếp tục. Điều này biến một prompt-response một lần thành một vòng lặp hướng đến mục tiêu. Hook Stop có thể là điểm tích hợp mạnh nhất trong toàn bộ hệ thống.
 
 ---
 
-## Apply This: Designing an Extensibility System
+## Áp Dụng Điều Này: Thiết Kế Hệ Thống Mở Rộng
 
-**Separate content from control flow.** Skills add capabilities; hooks constrain behavior. Conflating the two makes it impossible to reason about what a plugin does versus what it prevents.
+**Tách nội dung khỏi luồng kiểm soát.** Skills thêm khả năng; hooks ràng buộc hành vi. Gộp cả hai lại làm cho không thể lý luận về những gì một plugin làm so với những gì nó ngăn chặn.
 
-**Freeze configuration at trust boundaries.** The snapshot mechanism captures hooks at the moment of consent and never re-reads implicitly. If your system executes user-provided code, this eliminates TOCTOU attacks.
+**Đóng băng cấu hình tại ranh giới tin cậy.** Cơ chế snapshot nắm bắt hook tại thời điểm đồng ý và không bao giờ đọc lại một cách ngầm định. Nếu hệ thống của bạn thực thi mã do người dùng cung cấp, điều này loại bỏ các cuộc tấn công TOCTOU (time-of-check to time-of-use).
 
-**Use uncommon exit codes for semantic signals.** Exit code 1 is noise -- every unhandled error produces it. Exit code 2 as the blocking signal prevents accidental enforcement. Choose signals that require deliberate intent.
+**Sử dụng mã thoát ít phổ biến cho tín hiệu ngữ nghĩa.** Mã thoát 1 là nhiễu -- mọi lỗi chưa được xử lý đều tạo ra nó. Mã thoát 2 như tín hiệu chặn ngăn việc thực thi ngẫu nhiên. Chọn các tín hiệu yêu cầu ý định có chủ ý.
 
-**Validate at the socket level, not the application level.** The SSRF guard runs at DNS lookup time, not as a pre-flight check. This eliminates the DNS rebinding window. When validating network destinations, the check must be atomic with the connection.
+**Xác thực ở cấp socket, không phải cấp ứng dụng.** Bộ bảo vệ SSRF (Server-Side Request Forgery) chạy lúc tra cứu DNS, không phải như kiểm tra trước khi thực hiện. Điều này loại bỏ cửa sổ DNS rebinding. Khi xác thực đích mạng, kiểm tra phải là nguyên tử với kết nối.
 
-**Optimize for the common case.** The internal callback fast path (-70% overhead) recognizes that most hook invocations hit only internal callbacks. The two-phase skill loading recognizes that most skills are never invoked in a given session. Each optimization targets the actual distribution of usage.
+**Tối ưu hóa cho trường hợp phổ biến.** Đường dẫn nhanh callback nội bộ (giảm 70% overhead) nhận ra rằng hầu hết các lần gọi hook chỉ chạm đến callback nội bộ. Tải skill hai giai đoạn nhận ra rằng hầu hết các skill không bao giờ được gọi trong một phiên nhất định. Mỗi tối ưu hóa nhắm vào phân phối thực tế của việc sử dụng.
 
-The extensibility system reflects a mature understanding of the tension between power and safety. Skills give the model new capabilities bounded by the MCP security line (Chapter 15). Hooks give external code influence over the model's actions bounded by the snapshot mechanism, exit code semantics, and policy cascade. Neither system trusts the other -- and that mutual distrust is what makes the combination safe to deploy at scale.
+Hệ thống mở rộng phản ánh sự hiểu biết trưởng thành về sự căng thẳng giữa sức mạnh và an toàn. Skills cung cấp cho model khả năng mới bị giới hạn bởi ranh giới bảo mật MCP (Chương 15). Hooks cung cấp cho mã bên ngoài ảnh hưởng đến hành động của model bị giới hạn bởi cơ chế snapshot, ngữ nghĩa mã thoát, và cascade chính sách. Không hệ thống nào tin tưởng hệ thống kia -- và sự không tin tưởng lẫn nhau đó là điều làm cho sự kết hợp an toàn để triển khai ở quy mô lớn.
 
-The next chapter turns to the visual layer: how Claude Code renders a reactive terminal UI at 60fps and processes input across five terminal protocols.
+Chương tiếp theo chuyển sang lớp hình ảnh: cách Claude Code render giao diện terminal phản ứng ở 60fps và xử lý đầu vào trên năm giao thức terminal.
